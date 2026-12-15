@@ -161,8 +161,17 @@ class DownloadGroup internal constructor(
         refresh()
     }
 
+    internal fun onTaskSnapshotChanged(previous: NodeSnapshot, next: NodeSnapshot) {
+        if (previous == next) return
+        if (previous.state == NodeState.Idle && next.state == NodeState.Queued) {
+            includePendingTask(queued = true)
+        } else {
+            refresh()
+        }
+    }
+
     /** A new idle/queued file contributes zero bytes and an unknown total at each ancestor. */
-    internal fun includePendingTask(queued: Boolean) {
+    private fun includePendingTask(queued: Boolean) {
         val before = current.value
         val state = when {
             before.state == NodeState.Running -> NodeState.Running
@@ -177,25 +186,36 @@ class DownloadGroup internal constructor(
     }
 
     /** 调用方持有树锁。空分组没有文件，不参与祖先的状态判定。 */
-    internal fun refresh() {
+    private fun refresh() {
         if (destroyed) return
-        val values = members.filter { it !is DownloadGroup || it.containsTasks }.map { it.snapshot.value }
-        containsTasks = values.isNotEmpty()
-        val state = when {
-            values.isEmpty() -> NodeState.Idle
-            values.any { it.state == NodeState.Running } -> NodeState.Running
-            values.any { it.state == NodeState.Queued } -> NodeState.Queued
-            else -> values.firstOrNull { it.state is NodeState.Failed }?.state ?: when {
-                values.any { it.state == NodeState.Paused } -> NodeState.Paused
-                values.any { it.state == NodeState.Idle } -> NodeState.Idle
-                else -> NodeState.Completed
-            }
+        var state: NodeState? = null
+        var downloaded = 0L
+        var total: Long? = 0L
+        for (child in members) {
+            if (child is DownloadGroup && !child.containsTasks) continue
+            val value = child.snapshot.value
+            if (state == null || value.state.priority > state.priority) state = value.state
+            downloaded += value.downloadedBytes
+            total = if (total != null && value.totalBytes != null) total + value.totalBytes else null
         }
-        val total = if (values.any { it.totalBytes == null }) null else values.sumOf { it.totalBytes!! }
-        current.value = NodeSnapshot(state, values.sumOf { it.downloadedBytes }, total)
+        val hasTasks = state != null
+        val next = NodeSnapshot(state ?: NodeState.Idle, downloaded, total)
+        if (hasTasks == containsTasks && next == current.value) return
+        containsTasks = hasTasks
+        current.value = next
         parent?.refresh()
     }
 
     fun addHeader(key: String, value: String) = synchronized(tree) { headers[key] = value }
     fun addHeaders(headers: Map<String, String>) = synchronized(tree) { this.headers.putAll(headers) }
 }
+
+private val NodeState.priority: Int
+    get() = when (this) {
+        NodeState.Running -> 5
+        NodeState.Queued -> 4
+        is NodeState.Failed -> 3
+        NodeState.Paused -> 2
+        NodeState.Idle -> 1
+        NodeState.Completed -> 0
+    }

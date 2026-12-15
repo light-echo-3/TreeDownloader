@@ -47,26 +47,50 @@ class TreePerformanceTest {
         }
     }
 
-    @Test fun buildingWideAndNestedTreesDoesNotScanExistingSiblings() {
+    private class CountingMembers : LinkedHashSet<INode>() {
         var visits = 0
-        val members = object : LinkedHashSet<INode>() {
-            override fun iterator(): MutableIterator<INode> {
-                val original = super.iterator()
-                return object : MutableIterator<INode> by original {
-                    override fun next(): INode {
-                        visits++
-                        return original.next()
-                    }
+            private set
+
+        override fun iterator(): MutableIterator<INode> {
+            val original = super.iterator()
+            return object : MutableIterator<INode> by original {
+                override fun next(): INode {
+                    visits++
+                    return original.next()
                 }
             }
         }
+    }
+
+    @Test fun unchangedBranchSkipsRootRefreshAndChangedBranchScansRootOnce() {
+        val members = CountingMembers()
+        val root = DownloadGroup("root", DownloadTree(DownloadConfig()), null, null, members)
+        try {
+            val branch = root.addGroup("branch")
+            root.addGroup("empty")
+            val first = branch.addTask("http://example.invalid", File(folder.root, "first").path)
+            val second = branch.addTask("http://example.invalid", File(folder.root, "second").path)
+            first.destroy()
+            assertEquals(0, members.visits)
+            assertEquals(NodeSnapshot(NodeState.Idle, 0, null), root.snapshot.value)
+
+            second.destroy()
+            assertEquals(2, members.visits)
+            assertEquals(NodeSnapshot(NodeState.Idle, 0, 0), root.snapshot.value)
+        } finally {
+            root.destroy()
+        }
+    }
+
+    @Test fun buildingWideAndNestedTreesDoesNotScanExistingSiblings() {
+        val members = CountingMembers()
         val root = DownloadGroup("root", DownloadTree(DownloadConfig(maxConcurrentRequests = 1)), null, null, members)
         try {
             repeat(1024) { i ->
                 root.addTask("http://example.invalid", File(folder.root, "flat-$i").path)
                 root.addGroup("dir-$i").addTask("http://example.invalid", File(folder.root, "nested-$i").path)
             }
-            assertEquals(0, visits)
+            assertEquals(0, members.visits)
             assertEquals(NodeSnapshot(NodeState.Idle, 0, null), root.snapshot.value)
             assertEquals(2048, root.children.size)
             assertThrows(IllegalArgumentException::class.java) { root.addGroup("dir-0") }

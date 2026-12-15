@@ -204,9 +204,9 @@ class DownloadTask internal constructor(
     }
 
     private fun publish(value: NodeSnapshot) {
-        val firstQueue = current.value.state == NodeState.Idle && value.state == NodeState.Queued
+        val previous = current.value
         current.value = value
-        if (firstQueue) parent?.includePendingTask(queued = true) else parent?.refresh()
+        parent?.onTaskSnapshotChanged(previous, value)
     }
 
     private fun setState(state: NodeState) {
