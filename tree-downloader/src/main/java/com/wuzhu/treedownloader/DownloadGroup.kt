@@ -67,6 +67,7 @@ class DownloadGroup internal constructor(
             it.headers.putAll(headers)
             it.started = started
             members.add(it)
+            refresh()
         }
     }
 
@@ -163,7 +164,9 @@ class DownloadGroup internal constructor(
 
     internal fun onTaskSnapshotChanged(previous: NodeSnapshot, next: NodeSnapshot) {
         if (previous == next) return
-        if (previous.state == NodeState.Idle && next.state == NodeState.Queued) {
+        if (previous.state == next.state && previous.totalBytes == next.totalBytes) {
+            addDownloadedBytes(next.downloadedBytes - previous.downloadedBytes)
+        } else if (previous.state == NodeState.Idle && next.state == NodeState.Queued) {
             includePendingTask(queued = true)
         } else {
             refresh()
@@ -183,6 +186,13 @@ class DownloadGroup internal constructor(
         containsTasks = true
         current.value = before.copy(state = state, totalBytes = null)
         parent?.includePendingTask(queued)
+    }
+
+    private fun addDownloadedBytes(delta: Long) {
+        if (destroyed) return
+        val before = current.value
+        current.value = before.copy(downloadedBytes = before.downloadedBytes + delta)
+        parent?.addDownloadedBytes(delta)
     }
 
     /** 调用方持有树锁。空分组没有文件，不参与祖先的状态判定。 */

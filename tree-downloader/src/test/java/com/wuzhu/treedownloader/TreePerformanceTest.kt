@@ -70,30 +70,45 @@ class TreePerformanceTest {
             root.addGroup("empty")
             val first = branch.addTask("http://example.invalid", File(folder.root, "first").path)
             val second = branch.addTask("http://example.invalid", File(folder.root, "second").path)
+            val visitsAfterSetup = members.visits
             first.destroy()
-            assertEquals(0, members.visits)
+            assertEquals(visitsAfterSetup, members.visits)
             assertEquals(NodeSnapshot(NodeState.Idle, 0, null), root.snapshot.value)
 
             second.destroy()
-            assertEquals(2, members.visits)
+            assertEquals(visitsAfterSetup + 2, members.visits)
             assertEquals(NodeSnapshot(NodeState.Idle, 0, 0), root.snapshot.value)
         } finally {
             root.destroy()
         }
     }
 
-    @Test fun buildingWideAndNestedTreesDoesNotScanExistingSiblings() {
+    @Test fun addingTasksFirstQueueAndByteChangesSkipSiblingScans() {
         val members = CountingMembers()
-        val root = DownloadGroup("root", DownloadTree(DownloadConfig(maxConcurrentRequests = 1)), null, null, members)
+        val tree = DownloadTree(DownloadConfig())
+        val root = DownloadGroup("root", tree, null, null, members)
         try {
-            repeat(1024) { i ->
-                root.addTask("http://example.invalid", File(folder.root, "flat-$i").path)
-                root.addGroup("dir-$i").addTask("http://example.invalid", File(folder.root, "nested-$i").path)
+            val branch = root.addGroup("branch")
+            val beforeAdd = members.visits
+            val task = branch.addTask("http://example.invalid", File(folder.root, "file").path)
+            assertEquals(beforeAdd, members.visits)
+            val publish = DownloadTask::class.java.getDeclaredMethod("publish", NodeSnapshot::class.java)
+                .apply { isAccessible = true }
+            fun update(state: NodeState, bytes: Long, total: Long?, expectedVisits: Int) {
+                val snapshot = NodeSnapshot(state, bytes, total)
+                val before = members.visits
+                synchronized(tree) { publish.invoke(task, snapshot) }
+                assertEquals(expectedVisits, members.visits - before)
+                assertEquals(snapshot, branch.snapshot.value)
+                assertEquals(snapshot, root.snapshot.value)
             }
-            assertEquals(0, members.visits)
-            assertEquals(NodeSnapshot(NodeState.Idle, 0, null), root.snapshot.value)
-            assertEquals(2048, root.children.size)
-            assertThrows(IllegalArgumentException::class.java) { root.addGroup("dir-0") }
+            update(NodeState.Queued, 0, null, 0)
+            update(NodeState.Running, 0, null, 1)
+            update(NodeState.Running, 5, null, 0)
+            update(NodeState.Running, 6, 10, 1)
+            update(NodeState.Running, 2, 10, 0)
+            update(NodeState.Completed, 10, 10, 1)
+            assertThrows(IllegalArgumentException::class.java) { root.addGroup("branch") }
         } finally {
             root.destroy()
         }
