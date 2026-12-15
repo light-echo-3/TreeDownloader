@@ -6,6 +6,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -59,6 +60,10 @@ class DownloadGroup internal constructor(
     private var started = false
     private var destroyed = false
     private var containsTasks = false
+
+    /** 在 Dispatchers.IO 上执行整批建树操作并返回其结果。每次添加的节点立即生效。 */
+    suspend fun <T> buildTree(block: DownloadGroup.() -> T): T =
+        withContext(Dispatchers.IO) { block() }
 
     fun addGroup(key: String): DownloadGroup = synchronized(tree) {
         check(!destroyed) { "下载组已销毁" }

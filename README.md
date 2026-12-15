@@ -27,19 +27,22 @@ Pixel 7（Android 16、Wi-Fi）各 6 轮实测均为 HTTP/1.1。每轮使用新�
 ```kotlin
 val config = DownloadConfig(segmentSizeBytes = 8L * 1024 * 1024, maxConcurrentRequests = 4)
 val root = Downloader.findOrCreateDownloadGroup("assets", config)
-val images = root.addGroup("images")
-val icons = images.addGroup("icons")
-val task = icons.addTask(url, File(filesDir, "icon.png").path)
-
 lifecycleScope.launch {
+    root.buildTree {
+        val images = addGroup("images")
+        val icons = images.addGroup("icons")
+        icons.addTask(url, File(filesDir, "icon.png").path)
+    }
+    root.start()
     repeatOnLifecycle(Lifecycle.State.STARTED) {
         root.snapshot.collect { value ->
             renderProgress(value.downloadedBytes, value.totalBytes, value.progressPercent)
         }
     }
 }
-root.start()
 ```
+
+`buildTree` 在 `Dispatchers.IO` 上执行整个代码块并返回结果。直接调用 `addGroup()` 和 `addTask()` 时，它们在当前线程同步执行。
 
 任务和分组都实现 `INode`。通过 `parent` 和 `children` 遍历树，通过 `snapshot` 观察状态和字节数。分组累加子树中的文件大小和已下载字节数。任一文件的总大小未知时，总大小和百分比均为 `null`。空分组的大小为零，状态为 `Idle`，不影响其他文件的完成判定。
 

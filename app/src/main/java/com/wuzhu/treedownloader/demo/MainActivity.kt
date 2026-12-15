@@ -14,8 +14,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.wuzhu.treedownloader.DownloadGroup
 import com.wuzhu.treedownloader.Downloader
 import com.wuzhu.treedownloader.NodeState
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import java.io.File
@@ -35,7 +33,7 @@ class MainActivity : AppCompatActivity() {
         action.isEnabled = false
         lifecycleScope.launch {
             val root = Downloader.findOrCreateDownloadGroup("games/game/test")
-            val (destination, entries) = withContext(Dispatchers.IO) {
+            val (destination, entries) = root.buildTree {
                 val folder = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "games/game/test")
                 val manifest = assets.open("game-test.json").bufferedReader().use { JSONArray(it.readText()) }
                 // A recreated Activity can arrive while its predecessor is still building the same tree.

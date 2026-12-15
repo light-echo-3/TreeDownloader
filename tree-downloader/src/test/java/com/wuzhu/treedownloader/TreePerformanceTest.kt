@@ -13,6 +13,21 @@ import java.util.concurrent.TimeUnit
 class TreePerformanceTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun buildTreeRunsOffCallerThreadAndReturnsTheAddedNode() = runBlocking {
+        val caller = Thread.currentThread()
+        val root = DownloadGroup("root")
+        try {
+            val task = root.buildTree {
+                assertNotSame(caller, Thread.currentThread())
+                addGroup("branch").addTask("https://example.invalid/file", File(folder.root, "file").path)
+            }
+            assertSame(task, root.children.single().children.single())
+            assertSame(caller, Thread.currentThread())
+        } finally {
+            root.destroy()
+        }
+    }
+
     @Test fun startReservesImmediatelyButChecksWorkPathsOnTheWorker() = runBlocking {
         val tree = DownloadTree(DownloadConfig(maxConcurrentRequests = 1))
         val target = folder.newFile().apply { writeText("ab") }
