@@ -66,11 +66,13 @@ object Downloader {
 
     @JvmOverloads
     @JvmStatic
-    @Synchronized
     fun startDownloadGroup(key: String, config: DownloadConfig = DownloadConfig()): DownloadGroup {
-        val downloadGroup = findOrCreateDownloadGroup(key, config)
-        downloadGroup.start()
-        return downloadGroup
+        // Never hold the registry monitor while acquiring a tree lock or notifying observers.
+        while (true) {
+            val group = findOrCreateDownloadGroup(key, config)
+            if (group.startIfAlive()) return group
+            // A concurrent destroy unregistered this instance between lookup and start.
+        }
     }
 
     @JvmStatic
@@ -78,20 +80,17 @@ object Downloader {
         startDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
 
     @JvmStatic
-    @Synchronized
     fun stopDownloadGroup(key: String) {
         findDownloadGroup(key)?.stop()
     }
 
 
     @JvmStatic
-    @Synchronized
     fun destroyAllGroup() {
         downloadGroups.values.toList().forEach { it.destroy() }
     }
 
     @JvmStatic
-    @Synchronized
     fun destroyGroup(key: String) {
         findDownloadGroup(key)?.destroy()
     }

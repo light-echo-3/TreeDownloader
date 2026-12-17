@@ -1,6 +1,8 @@
 package com.wuzhu.treedownloader
 
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okio.ByteString
@@ -185,5 +187,69 @@ class PublishedFileTest {
         assertEquals(NodeState.Completed, download().getState())
         assertEquals(payload, target.readText())
         assertEquals(2, server.requestCount)
+    }
+
+    @Test fun stopDuringRecordWriteCannotUndoPublication() = runBlocking {
+        val mkfifo = File("/usr/bin/mkfifo")
+        org.junit.Assume.assumeTrue("Requires POSIX FIFO", mkfifo.canExecute())
+        val staging = File(DownloadSegments.checkpoint(temp).path + ".new")
+        staging.parentFile!!.mkdirs()
+        assertEquals(0, ProcessBuilder(mkfifo.path, staging.path).start().waitFor())
+        val root = DownloadGroup("publish")
+        val child = root.addTask(server.url("/asset").toString(), target.path)
+        server.enqueue(MockResponse().setBody(payload))
+        val job = child.start()
+        try {
+            // The staging FIFO blocks the record writer after rename until a reader opens it.
+            withTimeout(5000) { while (!target.isFile) delay(5) }
+            child.stop()
+        } finally {
+            RandomAccessFile(staging, "rw").use { withTimeout(5000) { job.join() } }
+            root.stop()
+        }
+        assertEquals(payload, target.readText())
+        assertEquals(NodeState.Completed, child.getState())
+        assertEquals(child.snapshot.value, root.snapshot.value)
+        root.destroy()
+    }
+
+    @Test fun rangeValidatorOnlyGoesToTheProbedRedirectTarget() = runBlocking {
+        MockWebServer().use { origin ->
+            repeat(2) {
+                origin.enqueue(MockResponse().setResponseCode(302).setHeader("Location", server.url("/asset")))
+            }
+            server.enqueue(range(0, 0))
+            server.enqueue(range(0, 8))
+            val task = DownloadTask(origin.url("/redirect").toString(), target.path,
+                config = DownloadConfig(segmentSizeBytes = 9))
+            task.download()
+            assertEquals(NodeState.Completed, task.getState())
+            assertEquals(payload, target.readText())
+            assertEquals(2, origin.requestCount)
+            assertEquals(2, server.requestCount)
+            repeat(2) { assertNull(origin.takeRequest().getHeader("If-Range")) }
+            assertNull(server.takeRequest().getHeader("If-Range"))
+            assertEquals(tag, server.takeRequest().getHeader("If-Range"))
+        }
+    }
+
+    @Test fun savedTagIsScopedToExactUrlIncludingRedirects() = runBlocking {
+        server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
+        download()
+        server.takeRequest()
+        MockWebServer().use { other ->
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", other.url("/asset")))
+            other.enqueue(MockResponse().setBody("foreign").setHeader("ETag", tag))
+            assertEquals(NodeState.Completed, download().getState())
+            assertEquals(tag, server.takeRequest().getHeader("If-None-Match"))
+            assertNull(other.takeRequest().getHeader("If-None-Match"))
+
+            server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
+            download()
+            assertNull(server.takeRequest().getHeader("If-None-Match"))
+            server.enqueue(MockResponse().setBody("new path"))
+            download(path = "/another")
+            assertNull(server.takeRequest().getHeader("If-None-Match"))
+        }
     }
 }

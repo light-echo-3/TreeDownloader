@@ -116,9 +116,10 @@ class DownloadTask internal constructor(
             }
         }
         if (!job.isCancelled) {
-            currentSegments.value = SegmentProgress.Pending
+            // Either flow can run observers inline. Make the lazy job stoppable and reusable first.
             if (state == NodeState.Completed) publish(NodeSnapshot(NodeState.Queued, 0, null))
             else setState(NodeState.Queued)
+            if (lastRun === job && !job.isCancelled) currentSegments.value = SegmentProgress.Pending
         }
         job.start()
         job
@@ -149,7 +150,7 @@ class DownloadTask internal constructor(
 
     private suspend fun transfer(run: Job, httpClient: OkHttpClient, requestHeaders: Map<String, String>) {
         val target = files.target
-        var cached = !md5.isNullOrBlank() && withContext(Dispatchers.IO) {
+        val cached = !md5.isNullOrBlank() && withContext(Dispatchers.IO) {
             target.isFile && FileChecksum.matches(target, md5, null, run)
         }
         if (!cached) {
@@ -160,29 +161,31 @@ class DownloadTask internal constructor(
                         run.ensureActive()
                         if (getState() == NodeState.Queued) {
                             currentSegments.value = SegmentProgress.Probing
+                            run.ensureActive()
                             setState(NodeState.Running)
                         }
                     }
                 },
                 progress = { bytes, total, segments ->
                     synchronized(tree) {
-                        if (lastRun === run) {
-                            currentSegments.value = segments
-                            val state = if (run.isActive) NodeState.Running else NodeState.Paused
-                            publish(NodeSnapshot(state, bytes, total))
-                        }
+                        if (lastRun !== run) return@synchronized
+                        currentSegments.value = segments
+                        // A segment observer may have stopped and restarted this task.
+                        if (lastRun !== run) return@synchronized
+                        val state = if (run.isActive) NodeState.Running else NodeState.Paused
+                        publish(NodeSnapshot(state, bytes, total))
                     }
                 },
             )
             try {
                 val remote = transfer.download(target.takeIf { md5.isNullOrBlank() })
-                cached = remote == null
-                if (remote != null) withContext(Dispatchers.IO) {
+                if (remote != null) return withContext(Dispatchers.IO) {
                     val checksum = FileChecksum.verify(temp, md5, remote.checksum, run)
                     val record = PublishedFile(remote.url, remote.etag, checkNotNull(remote.size), checksum)
                     synchronized(tree) {
                         run.ensureActive()
                         if (!temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
+                        publish(NodeSnapshot(NodeState.Completed, record.size, record.size))
                     }
                     try {
                         record.save(temp)
@@ -195,6 +198,7 @@ class DownloadTask internal constructor(
                 synchronized(tree) {
                     run.ensureActive()
                     currentSegments.value = SegmentProgress.Pending
+                    run.ensureActive()
                     publish(NodeSnapshot(NodeState.Running, 0, null))
                 }
                 throw error
@@ -203,7 +207,8 @@ class DownloadTask internal constructor(
         val size = target.length()
         synchronized(tree) {
             run.ensureActive()
-            if (cached) currentSegments.value = SegmentProgress.Cached
+            currentSegments.value = SegmentProgress.Cached
+            run.ensureActive()
             publish(NodeSnapshot(NodeState.Completed, size, size))
         }
     }

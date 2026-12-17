@@ -130,8 +130,12 @@ class DownloadGroup internal constructor(
         }.also { warmup = it }
     }
 
-    fun start(): Unit = synchronized(tree) {
-        check(!destroyed) { "下载组已销毁" }
+    fun start() {
+        check(startIfAlive()) { "下载组已销毁" }
+    }
+
+    internal fun startIfAlive(): Boolean = synchronized(tree) {
+        if (destroyed) return false
         warmup?.cancel()
         started = true
         val startCommand = ++command
@@ -143,6 +147,7 @@ class DownloadGroup internal constructor(
                 is DownloadTask -> child.start()
             }
         }
+        true
     }
 
     fun stop(): Unit = synchronized(tree) {

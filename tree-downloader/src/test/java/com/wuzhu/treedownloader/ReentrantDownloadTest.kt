@@ -1,6 +1,9 @@
 package com.wuzhu.treedownloader
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -14,6 +17,9 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 class ReentrantDownloadTest {
     @get:Rule val directory = TemporaryFolder()
@@ -101,5 +107,89 @@ class ReentrantDownloadTest {
         child.start().join()
         assertEquals(NodeState.Paused, child.getState())
         assertEquals(child.snapshot.value, root.snapshot.value)
+    }
+
+    @Test fun registryIsAvailableWhileStoppingUnderTreeLock() = runBlocking {
+        val group = Downloader.createDownloadGroup("stop-lock-test")
+        try {
+            val child = task("blocked", group)
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            child.start()
+            var available = false
+            launch(Dispatchers.Unconfined) {
+                child.snapshot.first { it.state == NodeState.Paused }
+                // Bound the wait so a regression cannot deadlock the test worker.
+                val lookup = FutureTask { Downloader.findOrCreateDownloadGroup(group.key) }
+                thread(isDaemon = true) { lookup.run() }
+                available = runCatching { lookup.get(2, TimeUnit.SECONDS) }.getOrNull() === group
+            }
+            Downloader.stopDownloadGroup(group.key)
+            assertTrue("Registry locked while notifying observers", available)
+        } finally {
+            group.destroy()
+        }
+    }
+
+    private suspend fun completedTask(): DownloadTask {
+        server.enqueue(MockResponse().setBody("original"))
+        val child = task("asset")
+        child.download()
+        assertEquals(NodeState.Completed, child.getState())
+        server.enqueue(MockResponse().setBody("changed"))
+        return child
+    }
+
+    @Test fun destroyingFromPendingObserverPreventsReplacement() = runBlocking {
+        val child = completedTask()
+        launch(Dispatchers.Unconfined) {
+            child.segmentProgress.first { it == SegmentProgress.Pending }
+            child.destroy()
+        }
+        child.download()
+        assertTrue(root.children.isEmpty())
+        assertEquals("original", File(child.localFileName).readText())
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun stoppingGroupFromPendingObserverCancelsRetry() = runBlocking {
+        val child = completedTask()
+        launch(Dispatchers.Unconfined) {
+            child.segmentProgress.first { it == SegmentProgress.Pending }
+            root.stop()
+        }
+        root.start()
+        assertEquals(NodeState.Paused, child.getState())
+        assertEquals(NodeState.Paused, root.getState())
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun startingFromPendingObserverJoinsRetry() = runBlocking {
+        val child = completedTask()
+        server.enqueue(MockResponse().setBody("duplicate"))
+        lateinit var nested: Job
+        launch(Dispatchers.Unconfined) {
+            child.segmentProgress.first { it == SegmentProgress.Pending }
+            nested = child.start()
+        }
+        val retry = child.start()
+        joinAll(retry, nested)
+        assertSame(retry, nested)
+        assertEquals(2, server.requestCount)
+        assertEquals("changed", File(child.localFileName).readText())
+    }
+
+    @Test fun stoppingDuringProbeDoesNotReturnToRunning() = runBlocking {
+        val child = task("probe")
+        val states = mutableListOf<NodeState>()
+        val collector = launch(Dispatchers.Unconfined) { child.snapshot.collect { states.add(it.state) } }
+        launch(Dispatchers.Unconfined) {
+            child.segmentProgress.first { it == SegmentProgress.Probing }
+            child.stop()
+        }
+        child.start().join()
+        collector.cancelAndJoin()
+        assertEquals(NodeState.Paused, child.getState())
+        assertFalse(states.dropWhile { it != NodeState.Paused }.contains(NodeState.Running))
+        assertEquals(0, server.requestCount)
     }
 }

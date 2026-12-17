@@ -85,6 +85,17 @@ internal class RangeTransfer(
         }
     }
 
+    // OkHttp follows redirects within one Call. Scope validators to each actual network URL.
+    private fun conditionalClient(url: String, name: String, etag: String): OkHttpClient =
+        client.newBuilder().addNetworkInterceptor { chain ->
+            val request = chain.request()
+            val scoped = request.newBuilder().apply {
+                if (request.url().toString() == url) header(name, etag)
+                else removeHeader(name)
+            }.build()
+            chain.proceed(scoped)
+        }.build()
+
     private suspend fun inspect(target: File?): Probe = withRequestPermit { job ->
         ensureDirectory()
         val saved = if (target != null && target.isFile) {
@@ -92,10 +103,11 @@ internal class RangeTransfer(
         } else null
         val direct = tree.config.segmentSizeBytes == Long.MAX_VALUE &&
             !temp.exists() && !DownloadSegments.checkpoint(temp).exists()
-        val req = base.newBuilder().header("Range", if (direct) "bytes=0-" else "bytes=0-0").apply {
-            if (saved?.etag != null) header("If-None-Match", saved.etag)
-        }.build()
-        client.newCall(req).executeCancellable { response ->
+        val req = base.newBuilder().header("Range", if (direct) "bytes=0-" else "bytes=0-0").build()
+        val probeClient = if (saved?.etag != null) {
+            conditionalClient(saved.url, "If-None-Match", saved.etag)
+        } else client
+        probeClient.newCall(req).executeCancellable { response ->
             when (response.code()) {
                 200 -> {
                     val meta = metadata(response, response.body()?.contentLength()?.takeIf { it >= 0 }, true)
@@ -160,12 +172,13 @@ internal class RangeTransfer(
         progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
             val pending = plan.segments.filter { it.nextOffset < it.endExclusive }
+            val rangeClient = conditionalClient(version.url, "If-Range", version.etag)
             val work = pending.iterator()
             repeat(minOf(pending.size, tree.config.maxConcurrentRequests)) {
                 launch {
                     while (true) {
                         val segment = synchronized(work) { if (work.hasNext()) work.next() else null } ?: break
-                        downloadSegment(plan, segment)
+                        downloadSegment(plan, segment, rangeClient)
                     }
                 }
             }
@@ -181,15 +194,14 @@ internal class RangeTransfer(
         return RemoteFile(version.url, version.etag, version.size, plan.checksum)
     }
 
-    private suspend fun downloadSegment(plan: DownloadSegments, segment: DownloadSegment) {
+    private suspend fun downloadSegment(plan: DownloadSegments, segment: DownloadSegment, rangeClient: OkHttpClient) {
         val version = plan.version
         val offset = segment.nextOffset
         val end = segment.endExclusive - 1
         val part = base.newBuilder()
             .header("Range", "bytes=$offset-$end")
-            .header("If-Range", version.etag)
             .build()
-        request(part) { job, response ->
+        request(part, rangeClient) { job, response ->
             when (response.code()) {
                 206 -> Unit
                 200, 400, 412, 416, 501 -> throw UnsafeRange()
@@ -277,8 +289,10 @@ internal class RangeTransfer(
         }
     }
 
-    private suspend fun <T> request(req: Request, consume: suspend (Job, Response) -> T): T =
-        withRequestPermit { job -> client.newCall(req).executeCancellable { consume(job, it) } }
+    private suspend fun <T> request(
+        req: Request, httpClient: OkHttpClient = client, consume: suspend (Job, Response) -> T,
+    ): T =
+        withRequestPermit { job -> httpClient.newCall(req).executeCancellable { consume(job, it) } }
 
     private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = tree.permits.withPermit {
         withContext(Dispatchers.IO) {
