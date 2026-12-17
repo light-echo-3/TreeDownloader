@@ -79,12 +79,12 @@ class DownloadGroup internal constructor(
     private val empty = NodeSnapshot(NodeState.Idle, 0, 0)
     private val current = TreeState(tree, empty)
     override val snapshot: StateFlow<NodeSnapshot> = current
-    private val totals = GroupTotals()
+    private var totals: GroupTotals? = GroupTotals()
+    private val destroyed get() = totals == null
     private val headers = mutableMapOf<String, String>()
     private var warmup: Job? = null
     private var started = false
     private var batch: Batch? = null
-    private var destroyed = false
     private var contribution: NodeSnapshot? = null
 
     /** 在 Dispatchers.IO 上执行整批建树操作并返回其结果。每次添加的节点立即生效。 */
@@ -102,7 +102,7 @@ class DownloadGroup internal constructor(
     }
 
     fun addTask(downloadUrl: String, localFileName: String, md5: String? = null): DownloadTask {
-        val files = DownloadFiles(localFileName, md5)
+        val files = DownloadFiles(localFileName)
         return tree.update {
             check(!destroyed) { "下载组已销毁" }
             val task = DownloadTask(downloadUrl, localFileName, md5, tree, this, files)
@@ -218,24 +218,29 @@ class DownloadGroup internal constructor(
 
     fun destroy(): Unit = tree.update {
         if (destroyed) return@update
-        destroyed = true
+        totals = null
         batch = null
         cancelWarmup()
         started = false
         val owner = parent
         parent = null
         if (owner == null) Downloader.unregister(this) else owner.detach(this, contribution)
-        for (child in members.toList()) {
+        contribution = null
+        // 父组已扣除整棵子树的进度，子节点销毁时无需逐个移除和重新汇总。
+        for (child in members) {
             when (child) {
                 is DownloadTask -> child.destroy()
                 is DownloadGroup -> child.destroy()
             }
         }
+        members.clear()
+        groupKeys.clear()
         current.set(NodeSnapshot(NodeState.Paused, 0, 0))
         if (owner == null) tree.afterUpdate { tree.scope.cancel() }
     }
 
     internal fun detach(child: INode, previous: NodeSnapshot?) {
+        if (destroyed) return
         if (child is DownloadGroup) groupKeys.remove(child.key)
         members.remove(child)
         changed(child, previous, null)
@@ -243,14 +248,13 @@ class DownloadGroup internal constructor(
 
     internal fun changed(child: INode, before: NodeSnapshot?, after: NodeSnapshot?) {
         if (before == after) return
+        val aggregate = totals ?: return
         val previous = contribution
-        val next = totals.replace(child, before, after)
+        val next = aggregate.replace(child, before, after)
         if (previous == next) return
         contribution = next
-        if (!destroyed) {
-            current.set(next ?: empty)
-            parent?.changed(this, previous, next)
-        }
+        current.set(next ?: empty)
+        parent?.changed(this, previous, next)
     }
 
     fun addHeader(key: String, value: String) = synchronized(tree) { headers[key] = value }

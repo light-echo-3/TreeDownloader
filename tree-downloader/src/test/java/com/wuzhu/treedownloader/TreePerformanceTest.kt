@@ -6,6 +6,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -31,7 +32,7 @@ class TreePerformanceTest {
     @Test fun startReservesImmediatelyButChecksWorkPathsOnTheWorker() = runBlocking {
         val tree = DownloadTree(DownloadConfig(maxConcurrentRequests = 1))
         val target = folder.newFile().apply { writeText("ab") }
-        val files = DownloadFiles(target.path, null)
+        val files = DownloadFiles(target.path)
         val task = DownloadTask("https://example.invalid/file", target.path,
             "187ef4436122d1cc2f40dc2b92f0eba0", tree, null, files)
         val entered = CountDownLatch(1)
@@ -65,6 +66,13 @@ class TreePerformanceTest {
     private class CountingMembers : LinkedHashSet<INode>() {
         var visits = 0
             private set
+        var removals = 0
+            private set
+
+        override fun remove(element: INode): Boolean {
+            removals++
+            return super.remove(element)
+        }
 
         override fun iterator(): MutableIterator<INode> {
             val original = super.iterator()
@@ -74,6 +82,51 @@ class TreePerformanceTest {
                     return original.next()
                 }
             }
+        }
+    }
+
+    @Test fun destroyingAGroupClearsMembersInOnePass() {
+        val members = CountingMembers()
+        val tree = DownloadTree(DownloadConfig())
+        val root = DownloadGroup("root", tree, null, null, members)
+        val branch = root.addGroup("branch")
+        val nested = branch.addTask("http://example.invalid", folder.newFile().path)
+        val failed = root.addTask("http://example.invalid", folder.newFile().path)
+        tree.update { failed.publish(NodeSnapshot(NodeState.Failed(IOException()), 1, 2)) }
+        val before = members.visits
+
+        root.destroy()
+        root.destroy()
+        assertEquals(2, members.visits - before)
+        assertEquals(0, members.removals)
+        assertTrue(root.children.isEmpty())
+        assertTrue(branch.children.isEmpty())
+        assertNull(nested.parent)
+        assertNull(failed.parent)
+        assertTrue(tree.destinations.isEmpty())
+        assertEquals(NodeSnapshot(NodeState.Paused, 0, 0), root.snapshot.value)
+    }
+
+    @Test fun destroyingFailedSubtreeKeepsOnlySurvivingProgress() {
+        val tree = DownloadTree(DownloadConfig())
+        val root = DownloadGroup("root", tree, null, null)
+        try {
+            val branch = root.addGroup("remove")
+            val failed = branch.addTask("http://example.invalid", folder.newFile().path)
+            val sibling = root.addTask("http://example.invalid", folder.newFile().path)
+            tree.update {
+                failed.publish(NodeSnapshot(NodeState.Failed(IOException()), 1, 2))
+                sibling.publish(NodeSnapshot(NodeState.Completed, 3, 3))
+            }
+            assertTrue(root.getState() is NodeState.Failed)
+            branch.destroy()
+            assertEquals(sibling.snapshot.value, root.snapshot.value)
+            assertEquals(listOf(sibling), root.children)
+            assertEquals(NodeSnapshot(NodeState.Paused, 0, 0), branch.snapshot.value)
+            root.addGroup("remove").addTask("http://example.invalid", failed.localFileName)
+            assertEquals(NodeSnapshot(NodeState.Idle, 3, null), root.snapshot.value)
+        } finally {
+            root.destroy()
         }
     }
 

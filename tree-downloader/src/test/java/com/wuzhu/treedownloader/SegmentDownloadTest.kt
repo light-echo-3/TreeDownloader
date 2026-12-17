@@ -1,6 +1,5 @@
 package com.wuzhu.treedownloader
 
-import com.wuzhu.treedownloader.utils.FilePathUtils
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -69,7 +68,7 @@ class SegmentDownloadTest {
             for (mode in listOf("fixed", "chunked", "fallback")) {
                 val target = File(directory.root, mode)
                 val url = server.url("/$mode").toString()
-                val files = DownloadFiles(target.path, null)
+                val files = DownloadFiles(target.path)
                 files.temp.parentFile!!.mkdirs()
                 val plan = DownloadSegments.open(files.temp, Representation(url, tag, 9))
                 files.temp.writeText("123")
@@ -293,7 +292,7 @@ class SegmentDownloadTest {
         withTimeout(5000) {
             val url = server.url("/retry-verification").toString()
             val target = File(directory.root, "retry-md5").apply { writeText("previous") }
-            val temp = File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }
+            val temp = DownloadFiles(target.path).temp.also { it.parentFile!!.mkdirs() }
             val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
             plan.remember(FileChecksum.Md5("JfnnlDI7RTiF9RgfG2JNCw=="))
             temp.writeText("123456789")
@@ -377,7 +376,7 @@ class SegmentDownloadTest {
     @Test fun restoredRangesVerifySavedCrcEvenWhenNewProbeOmitsHeader() = runBlocking {
         val url = server.url("/restored").toString()
         val target = File(directory.root, "restored").apply { writeText("previous") }
-        val temp = File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }
+        val temp = DownloadFiles(target.path).temp.also { it.parentFile!!.mkdirs() }
         val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
         plan.remember(FileChecksum.Crc64(11051210869376104954uL))
         temp.writeText("123456780")

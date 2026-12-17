@@ -18,7 +18,7 @@ class PublishedFileTest {
     @get:Rule val directory = TemporaryFolder()
     private val server = MockWebServer()
     private val target get() = File(directory.root, "target")
-    private val temp get() = DownloadFiles(target.path, null).temp
+    private val temp get() = DownloadFiles(target.path).temp
     private val tag = "\"one\""
     private val payload = "123456789"
     private val digest = ByteString.encodeUtf8(payload).md5()
@@ -289,6 +289,41 @@ class PublishedFileTest {
             .addHeader("Content-Encoding", "identity").setBody("encoded bytes"))
         assertTrue(download().getState() is NodeState.Failed)
         assertEquals("original", target.readText())
+    }
+
+    @Test fun invalidFullProbeCannotConfirmMatchingCachedFile() = runBlocking {
+        server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
+        assertEquals(NodeState.Completed, download().getState())
+        val record = PublishedFile.read(temp)
+
+        // 即使版本和长度与本地记录相同，也要先拒绝带有区间标头的完整响应。
+        server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag)
+            .setHeader("Content-Range", "bytes 0-8/9"))
+        assertTrue(download().getState() is NodeState.Failed)
+        assertEquals(payload, target.readText())
+        assertEquals(record, PublishedFile.read(temp))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun invalidFullFallbackPreservesResumableRanges() = runBlocking {
+        target.writeText("original")
+        saveTwoCompletedRanges()
+        val checkpoint = DownloadSegments.checkpoint(temp)
+        val saved = checkpoint.readBytes()
+        // 分块探测回退后，也必须在清除断点前校验完整响应。
+        for (invalid in listOf(
+            MockResponse().setHeader("Content-Encoding", "gzip"),
+            MockResponse().setHeader("Content-Range", "bytes 0-2/9"),
+            MockResponse().addHeader("Content-MD5", "one").addHeader("Content-MD5", "two"),
+        )) {
+            server.enqueue(MockResponse().setResponseCode(416))
+            server.enqueue(invalid.setBody("new"))
+            assertTrue(download().getState() is NodeState.Failed)
+            assertEquals("original", target.readText())
+            assertEquals(payload, temp.readText())
+            assertArrayEquals(saved, checkpoint.readBytes())
+        }
+        assertEquals(6, server.requestCount)
     }
 
     @Test fun conflictingRangeHeadersRequireFreshFullResponse() = runBlocking {

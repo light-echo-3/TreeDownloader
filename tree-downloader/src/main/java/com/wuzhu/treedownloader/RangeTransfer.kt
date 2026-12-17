@@ -84,7 +84,8 @@ internal class RangeTransfer(
         }
         return request(base) { job, response ->
             if (response.code() != 200) throw IOException("完整下载返回 HTTP ${response.code()}")
-            writeFull(job, response)
+            val (body, meta) = fullResponse(response)
+            writeFull(job, body, meta)
         }
     }
 
@@ -114,9 +115,8 @@ internal class RangeTransfer(
             val length = validatedLength(response)
             when (response.code()) {
                 200 -> {
-                    val meta = metadata(response, response.body()?.contentLength()?.takeIf { it >= 0 }, true)
-                    if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
-                    meta.confirmedChecksum(saved)?.let(Probe::Cached) ?: Probe.Full(writeFull(job, response))
+                    val (body, meta) = fullResponse(response)
+                    meta.confirmedChecksum(saved)?.let(Probe::Cached) ?: Probe.Full(writeFull(job, body, meta))
                 }
                 304 -> {
                     val meta = metadata(response, length, false)
@@ -248,10 +248,15 @@ internal class RangeTransfer(
         }
     }
 
-    private suspend fun writeFull(job: Job, response: Response): RemoteFile {
+    // 复用缓存或清除断点前，先校验完整响应的标头。
+    private fun fullResponse(response: Response): Pair<ResponseBody, RemoteFile> {
         if (!identity(response) || response.header("Content-Range") != null) throw IOException("无效的完整文件响应")
         val body = response.body() ?: throw IOException("响应体为空")
-        val total = body.contentLength().takeIf { it >= 0 }
+        return body to metadata(response, body.contentLength().takeIf { it >= 0 }, true)
+    }
+
+    private suspend fun writeFull(job: Job, body: ResponseBody, meta: RemoteFile): RemoteFile {
+        val total = meta.size
         var written = 0L
         RandomAccessFile(temp, "rw").use { file ->
             job.ensureActive()
@@ -284,7 +289,7 @@ internal class RangeTransfer(
                 if (written != reported) progress(written, total, SegmentProgress.Sequential)
             }
         }
-        return metadata(response, written, true)
+        return if (total == null) meta.copy(size = written) else meta
     }
 
     private fun ensureDirectory() {

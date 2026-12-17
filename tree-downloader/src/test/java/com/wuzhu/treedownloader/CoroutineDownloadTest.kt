@@ -1,6 +1,5 @@
 package com.wuzhu.treedownloader
 
-import com.wuzhu.treedownloader.utils.FilePathUtils
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.Dispatcher
@@ -16,6 +15,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -50,13 +50,33 @@ class CoroutineDownloadTest {
         task.download()
         assertEquals(NodeState.Completed, task.getState())
         assertEquals("asset", target.readText())
-        val temp = File(FilePathUtils.getTempFileName(target.path, null))
+        val temp = DownloadFiles(target.path).temp
         assertEquals(".treedownloader", temp.parentFile!!.name)
         temp.writeText("abandoned")
-        assertTrue(Downloader.deleteTempFile(target.path, null))
+        assertTrue(Downloader.deleteTempFile(target.path))
         assertEquals("business", business.readText())
         assertEquals("user checkpoint", adjacentCheckpoint.readText())
         assertThrows(IllegalArgumentException::class.java) { DownloadTask(url("reserved"), temp.path) }
+    }
+
+    @Test fun aliasesAndDifferentMd5ValuesShareOneTemporaryFile() {
+        val target = file("asset").apply { writeText("old") }
+        val alias = Files.createSymbolicLink(file("alias").toPath(), target.toPath()).toString()
+        val first = group.addTask(url("first"), target.path, "0".repeat(32))
+        val temp = DownloadFiles(target.path).temp
+        temp.parentFile!!.mkdirs()
+        temp.writeText("partial")
+        assertTrue(first.isTempFileExists())
+        assertThrows(IllegalArgumentException::class.java) {
+            group.addTask(url("duplicate"), alias, "1".repeat(32))
+        }
+        first.destroy()
+
+        val second = group.addTask(url("second"), alias, "1".repeat(32))
+        assertTrue(second.isTempFileExists())
+        assertTrue(Downloader.deleteTempFile(alias))
+        assertFalse(temp.exists())
+        assertEquals("old", target.readText())
     }
 
     @Test fun pausingSequentialDownloadFlushesWrittenBytesToTheGroup() = runBlocking {
@@ -67,7 +87,7 @@ class CoroutineDownloadTest {
                 .setHeader("Content-Length", length * 4))
             val task = group.addTask(url("slow"), target.path)
             val job = task.start()
-            val temp = File(FilePathUtils.getTempFileName(target.path, null))
+            val temp = DownloadFiles(target.path).temp
             while (temp.length() != length) delay(5.milliseconds)
             task.stop()
             job.join()
@@ -135,7 +155,10 @@ class CoroutineDownloadTest {
             val owner = group.addTask(url("owner"), target.path)
             val running = owner.start()
             entered.await()
-            val temp = File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }.apply { writeText("saved") }
+            val temp = DownloadFiles(target.path).temp.apply {
+                parentFile!!.mkdirs()
+                writeText("saved")
+            }
             val rivalGroup = DownloadGroup("rival")
             try {
                 val rival = rivalGroup.addTask(url("rival"), alias)
@@ -145,12 +168,12 @@ class CoroutineDownloadTest {
                     task.download()
                     assertTrue(task.getState() is NodeState.Failed)
                 }
-                assertFalse(Downloader.deleteTempFile(alias, null))
+                assertFalse(Downloader.deleteTempFile(alias))
                 assertEquals("saved", temp.readText())
                 assertEquals(1, server.requestCount)
                 owner.stop()
                 running.join()
-                assertTrue(Downloader.deleteTempFile(alias, null))
+                assertTrue(Downloader.deleteTempFile(alias))
                 rival.download()
                 assertEquals(NodeState.Completed, rival.getState())
                 assertEquals("new", target.readText())
@@ -394,7 +417,7 @@ class CoroutineDownloadTest {
                 }
             }
             val target = file("retry")
-            File(FilePathUtils.getTempFileName(target.path, null)).also { it.parentFile!!.mkdirs() }.writeBytes(ByteArray(100))
+            DownloadFiles(target.path).temp.also { it.parentFile!!.mkdirs() }.writeBytes(ByteArray(100))
             val retry = group.addTask(url("retry"), target.path)
             group.addTask(url("ok"), file("ok").path)
             group.start()

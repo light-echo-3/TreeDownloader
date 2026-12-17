@@ -100,8 +100,8 @@ object Downloader {
     }
 
     @JvmStatic
-    fun deleteTempFile(localFile: String, downloadingMd5: String?): Boolean {
-        val files = DownloadFiles(localFile, downloadingMd5)
+    fun deleteTempFile(localFile: String): Boolean {
+        val files = DownloadFiles(localFile)
         if (!files.reserve()) return false
         return try {
             files.checkWorkPaths()

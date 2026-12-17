@@ -18,6 +18,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -36,6 +37,52 @@ class ReentrantDownloadTest {
     }
 
     // 使用 Unconfined 时，收集器会在 start() 返回前同步执行。
+    @Test fun cancellingJobFromQueueObserverAllowsReplacementAfterJoin() = runBlocking {
+        val child = task("early")
+        launch(Dispatchers.Unconfined) {
+            child.snapshot.first { it.state == NodeState.Queued }
+            child.start().cancel()
+        }
+        val job = child.start()
+        withTimeout(3000) { job.join() }
+        assertTrue(job.isCancelled)
+        assertEquals(NodeState.Paused, child.getState())
+        assertEquals(child.snapshot.value, root.snapshot.value)
+        assertEquals(0, server.requestCount)
+        child.destroy()
+        server.enqueue(MockResponse().setBody("ok"))
+        val replacement = task("early")
+        withTimeout(3000) { replacement.download() }
+        assertEquals(NodeState.Completed, replacement.getState())
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun destroyingDuringRetryKeepsPathReservedUntilLastRunCloses() = runBlocking {
+        val child = task("retry")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        launch(Dispatchers.Unconfined) {
+            child.snapshot.first { it.state == NodeState.Running }
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }
+        val first = child.start()
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            child.stop()
+            val retry = child.start()
+            child.destroy()
+            withTimeout(3000) { retry.join() }
+            assertTrue(retry.isCancelled)
+            assertThrows(IllegalArgumentException::class.java) { task("retry") }
+        } finally {
+            release.countDown()
+            withTimeout(3000) { first.join() }
+        }
+        assertEquals(NodeState.Idle, task("retry").getState())
+        assertEquals(0, server.requestCount)
+    }
+
     @Test fun removingQueuedTaskDuringStartStillStartsRemainingSibling() = runBlocking {
         val first = task("first")
         val removed = task("removed")

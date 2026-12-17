@@ -11,12 +11,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
 import java.io.IOException
+import kotlin.coroutines.resume
 
 @Keep
 class DownloadTask internal constructor(
@@ -25,7 +27,7 @@ class DownloadTask internal constructor(
     val md5: String?,
     private val tree: DownloadTree,
     parent: DownloadGroup?,
-    private val files: DownloadFiles = DownloadFiles(localFileName, md5),
+    private val files: DownloadFiles = DownloadFiles(localFileName),
 ) : INode {
     @JvmOverloads
     constructor(downloadUrl: String, localFileName: String, md5: String? = null, config: DownloadConfig = DownloadConfig()) :
@@ -52,7 +54,7 @@ class DownloadTask internal constructor(
     private val fileLock = Mutex()
     private var currentRun: Run? = null
     // 新一轮下载入队时，已暂停的上一轮可能仍在关闭文件。
-    private val inFlight = mutableSetOf<Run>()
+    private var inFlight = 0
     private val destination = files.target
     private var isDestroyed = false
     private val headers = mutableMapOf<String, String>()
@@ -90,13 +92,12 @@ class DownloadTask internal constructor(
 
     private fun startLocked(): Job {
         currentRun?.let { if (it.canJoin) return it.job }
-        val run = Run()
-        currentRun = run
-        inFlight.add(run)
         if (getState() == NodeState.Completed) publish(NodeSnapshot(NodeState.Queued, 0, null))
         else setState(NodeState.Queued)
         currentSegments.set(SegmentProgress.Pending)
-        run.schedule()
+        inFlight++
+        val run = Run()
+        currentRun = run
         return run.job
     }
 
@@ -121,7 +122,7 @@ class DownloadTask internal constructor(
         if (isDestroyed) return@update
         isDestroyed = true
         stopLocked()
-        if (inFlight.isEmpty()) tree.destinations.remove(destination)
+        if (inFlight == 0) tree.destinations.remove(destination)
         val group = parent
         parent = null
         if (group == null) tree.afterUpdate { tree.scope.cancel() } else group.detach(this, current.value)
@@ -133,20 +134,14 @@ class DownloadTask internal constructor(
         private val httpClient = configuredClient
         var committed: NodeSnapshot? = null
             private set
-        val job: Job = tree.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.LAZY) { execute() }
-
         val canJoin: Boolean
             get() = getState() in activeStates && (committed != null || !job.isCancelled)
 
-        fun schedule() {
-            // 延迟启动的协程若在启动前被取消，就不会进入 execute()。
-            job.invokeOnCompletion { if (it is CancellationException) finish(null) }
-            tree.afterUpdate { job.start() }
-        }
-
-        private suspend fun execute() {
+        val job: Job = tree.scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
             var failure: Exception? = null
             try {
+                // 先进入 try，再等排队通知发完。通知中取消也会经过同一个 finally。
+                suspendCancellableCoroutine<Unit> { ready -> tree.afterUpdate { ready.resume(Unit) } }
                 fileLock.withLock {
                     check(files.reserve()) { "目标文件正在使用：$localFileName" }
                     try {
@@ -169,8 +164,8 @@ class DownloadTask internal constructor(
         }
 
         private fun finish(failure: Exception?) = tree.update {
-            if (!inFlight.remove(this)) return@update
-            if (isDestroyed && inFlight.isEmpty()) tree.destinations.remove(destination)
+            inFlight--
+            if (isDestroyed && inFlight == 0) tree.destinations.remove(destination)
             if (currentRun !== this) return@update
             currentRun = null
             val result = committed

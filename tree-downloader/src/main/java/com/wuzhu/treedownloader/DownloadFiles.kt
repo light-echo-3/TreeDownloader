@@ -1,22 +1,25 @@
 package com.wuzhu.treedownloader
 
-import com.wuzhu.treedownloader.utils.FilePathUtils
+import okio.ByteString
 import java.io.File
 import java.io.IOException
 
 /** 下载和外部清理共用进程级文件占用机制，覆盖目标文件及其附属文件。 */
-internal class DownloadFiles(path: String, md5: String?) {
+internal class DownloadFiles(path: String) {
     val target = File(path).canonicalFile
-    val temp = File(FilePathUtils.getTempFileName(target.path, md5))
-    private val checkpoint = DownloadSegments.checkpoint(temp)
-    private val staging = File(checkpoint.path + ".new")
+
     init {
-        require(target.parentFile != null && target.path.split(File.separatorChar).none { it.equals(FilePathUtils.WORK_DIR, ignoreCase = true) }) {
+        require(target.parentFile != null && target.path.split(File.separatorChar).none { it.equals(WORK_DIR, ignoreCase = true) }) {
             "目标文件不能位于下载器保留目录内：$path"
         }
     }
 
-    // 即使调用方传入不同的 MD5，也按同一目标路径判断文件是否被占用。
+    // 保留文件名末尾的空字符，确保已有断点仍能按原路径找到。
+    val temp = File(target.parentFile, WORK_DIR)
+        .resolve(ByteString.encodeUtf8(target.name + '\u0000').sha256().hex())
+    private val checkpoint = DownloadSegments.checkpoint(temp)
+    private val staging = File(checkpoint.path + ".new")
+
     fun reserve(): Boolean = synchronized(inUse) { inUse.add(target) }
 
     fun checkWorkPaths() {
@@ -34,6 +37,7 @@ internal class DownloadFiles(path: String, md5: String?) {
     }
 
     private companion object {
+        const val WORK_DIR = ".treedownloader"
         val inUse = mutableSetOf<File>()
     }
 }
