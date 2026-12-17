@@ -155,7 +155,7 @@ internal class RangeTransfer(
     private suspend fun downloadRanges(probe: Probe.Version): RemoteFile {
         val version = probe.value
         val plan = withContext(Dispatchers.IO) {
-            DownloadSegments.open(temp, version, tree.config.segmentSizeBytes, probe.checksum)
+            DownloadSegments.open(temp, version, tree.config.segmentSizeBytes, probe.checksum, coroutineContext.job)
         }
         progress(plan.downloaded, version.size, plan.snapshot())
         coroutineScope {
@@ -227,7 +227,7 @@ internal class RangeTransfer(
                     if (input.read() != -1) throw UnsafeRange()
                     job.ensureActive()
                 }
-                plan.checkpointWritten(segment, position, file.fd, progress)
+                plan.checkpointWritten(segment, position, file.fd, buffer, progress)
             }
         }
     }

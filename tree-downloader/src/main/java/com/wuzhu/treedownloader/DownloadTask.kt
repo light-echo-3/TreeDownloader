@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.OkHttpClient
+import java.io.IOException
 
 @Keep
 class DownloadTask internal constructor(
@@ -183,7 +184,11 @@ class DownloadTask internal constructor(
                         run.ensureActive()
                         if (!temp.renameTo(target)) throw DownloadException("临时文件重命名失败")
                     }
-                    record.save(temp)
+                    try {
+                        record.save(temp)
+                    } catch (_: IOException) {
+                        // Rename committed the verified file. A missing cache record only prevents reuse.
+                    }
                 }
             } catch (error: ChecksumMismatch) {
                 files.deletePartial()
@@ -205,8 +210,9 @@ class DownloadTask internal constructor(
 
     private fun publish(value: NodeSnapshot) {
         val previous = current.value
-        current.value = value
-        parent?.onTaskSnapshotChanged(previous, value)
+        if (tree.publish(current, value)) {
+            parent?.onTaskSnapshotChanged(previous, value)
+        } else parent?.refresh()
     }
 
     private fun setState(state: NodeState) {

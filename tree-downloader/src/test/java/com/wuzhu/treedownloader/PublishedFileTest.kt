@@ -98,6 +98,22 @@ class PublishedFileTest {
         assertEquals(server.url("/other").toString(), PublishedFile.read(temp)!!.url)
     }
 
+    @Test fun damagedRangeIsDownloadedAgainWithoutDiscardingValidSibling() = runBlocking {
+        temp.parentFile!!.mkdirs()
+        val version = Representation(server.url("/asset").toString(), tag, 9)
+        val plan = DownloadSegments.open(temp, version, segmentSizeBytes = 5)
+        temp.writeText(payload)
+        for (segment in plan.segments) plan.saveTestOffset(temp, segment, segment.endExclusive)
+        RandomAccessFile(temp, "rw").use { it.writeBytes("XX") }
+        server.enqueue(range(0, 0))
+        server.enqueue(range(0, 4))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals(payload, target.readText())
+        assertEquals(2, server.requestCount)
+        server.takeRequest()
+        assertEquals("bytes=0-4", server.takeRequest().getHeader("Range"))
+    }
+
     @Test fun allRangesWrittenBeforeVerificationCannotMarkOldTargetComplete() = runBlocking {
         target.writeText("old bytes")
         temp.parentFile!!.mkdirs()
@@ -117,7 +133,8 @@ class PublishedFileTest {
         val staging = File(DownloadSegments.checkpoint(temp).path + ".new")
         assertTrue(staging.mkdir()) // Simulate an I/O failure between publication and recording it.
         server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
-        assertTrue(download().getState() is NodeState.Failed)
+        target.writeText("previous")
+        assertEquals(NodeState.Completed, download().getState())
         assertEquals(payload, target.readText())
         assertNull(PublishedFile.read(temp))
         assertTrue(staging.delete())

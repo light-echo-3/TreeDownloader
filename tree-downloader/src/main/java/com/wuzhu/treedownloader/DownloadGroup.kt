@@ -28,6 +28,16 @@ internal class DownloadTree(val config: DownloadConfig) {
     val permits = Semaphore(config.maxConcurrentRequests)
     val rateLimiter = config.maxBytesPerSecond?.let(::DownloadRateLimiter)
     val destinations = mutableSetOf<File>()
+
+    // StateFlow can resume an observer inline. After a nested publication the original
+    // delta may already be included in an ancestor, so recompute it from live children.
+    private var revision = 0L
+
+    fun publish(flow: MutableStateFlow<NodeSnapshot>, next: NodeSnapshot): Boolean {
+        val update = ++revision
+        flow.value = next
+        return revision == update
+    }
 }
 
 @Keep
@@ -58,6 +68,7 @@ class DownloadGroup internal constructor(
     private val headers = mutableMapOf<String, String>()
     private var warmup: Job? = null
     private var started = false
+    private var command = 0L
     private var destroyed = false
     private var containsTasks = false
 
@@ -123,7 +134,10 @@ class DownloadGroup internal constructor(
         check(!destroyed) { "下载组已销毁" }
         warmup?.cancel()
         started = true
-        for (child in members) {
+        val startCommand = ++command
+        for (child in members.toList()) {
+            if (command != startCommand) break
+            if (child.parent !== this) continue
             when (child) {
                 is DownloadGroup -> child.start()
                 is DownloadTask -> child.start()
@@ -134,7 +148,10 @@ class DownloadGroup internal constructor(
     fun stop(): Unit = synchronized(tree) {
         warmup?.cancel()
         started = false
-        for (child in members) {
+        val stopCommand = ++command
+        for (child in members.toList()) {
+            if (command != stopCommand) break
+            if (child.parent !== this) continue
             when (child) {
                 is DownloadTask -> child.stop()
                 is DownloadGroup -> child.stop()
@@ -146,6 +163,7 @@ class DownloadGroup internal constructor(
         if (destroyed) return
         if (parent == null) Downloader.unregister(this)
         destroyed = true
+        command++
         warmup?.cancel()
         started = false
         for (child in members.toList()) {
@@ -155,7 +173,7 @@ class DownloadGroup internal constructor(
             }
         }
         containsTasks = false
-        current.value = NodeSnapshot(NodeState.Paused, 0, 0)
+        tree.publish(current, NodeSnapshot(NodeState.Paused, 0, 0))
         val owner = parent
         parent = null
         if (owner == null) tree.scope.cancel() else owner.detach(this)
@@ -189,19 +207,21 @@ class DownloadGroup internal constructor(
         }
         if (containsTasks && before.totalBytes == null && before.state == state) return
         containsTasks = true
-        current.value = before.copy(state = state, totalBytes = null)
-        parent?.includePendingTask(queued)
+        if (tree.publish(current, before.copy(state = state, totalBytes = null))) {
+            parent?.includePendingTask(queued)
+        } else parent?.refresh()
     }
 
     private fun addDownloadedBytes(delta: Long) {
         if (destroyed) return
         val before = current.value
-        current.value = before.copy(downloadedBytes = before.downloadedBytes + delta)
-        parent?.addDownloadedBytes(delta)
+        if (tree.publish(current, before.copy(downloadedBytes = before.downloadedBytes + delta))) {
+            parent?.addDownloadedBytes(delta)
+        } else parent?.refresh()
     }
 
     /** 调用方持有树锁。空分组没有文件，不参与祖先的状态判定。 */
-    private fun refresh() {
+    internal fun refresh() {
         if (destroyed) return
         var state: NodeState? = null
         var downloaded = 0L
@@ -217,7 +237,7 @@ class DownloadGroup internal constructor(
         val next = NodeSnapshot(state ?: NodeState.Idle, downloaded, total)
         if (hasTasks == containsTasks && next == current.value) return
         containsTasks = hasTasks
-        current.value = next
+        tree.publish(current, next)
         parent?.refresh()
     }
 

@@ -21,6 +21,16 @@ class DownloadSegmentsRecoveryTest {
         return temp
     }
 
+    @Test fun resumedCrcCoversBothOriginalAndAppendedBytes() {
+        val temp = partial()
+        val resumed = DownloadSegments.open(temp, version)
+        temp.appendText("123")
+        resumed.saveTestOffset(temp, resumed.segments.single(), 8)
+        assertEquals(8L, DownloadSegments.open(temp, version).downloaded)
+        java.io.RandomAccessFile(temp, "rw").use { it.writeBytes("X") }
+        assertEquals(0L, DownloadSegments.open(temp, version).downloaded)
+    }
+
     @Test fun unreadableCheckpointPreservesBothFilesAndRetryResumes() {
         val temp = partial()
         val checkpoint = DownloadSegments.checkpoint(temp)
@@ -71,11 +81,11 @@ class DownloadSegmentsRecoveryTest {
         val (first, second) = plan.segments
         temp.writeText("1234567890")
         assertThrows(IOException::class.java) {
-            plan.checkpointWritten(first, first.endExclusive, java.io.FileDescriptor()) { _, _, _ -> fail() }
+            plan.checkpointWritten(first, first.endExclusive, java.io.FileDescriptor(), ByteArray(5)) { _, _, _ -> fail() }
         }
         java.io.RandomAccessFile(temp, "rw").use { file ->
             assertThrows(IOException::class.java) {
-                plan.checkpointWritten(second, second.endExclusive, file.fd) { _, _, _ -> fail() }
+                plan.checkpointWritten(second, second.endExclusive, file.fd, ByteArray(5)) { _, _, _ -> fail() }
             }
         }
         assertEquals(0L, DownloadSegments.open(temp, version).downloaded)
@@ -105,16 +115,17 @@ class DownloadSegmentsRecoveryTest {
         val half = ByteArray(512 * 1024)
         java.io.RandomAccessFile(temp, "rw").use { file ->
             file.write(half)
-            plan.checkpointWritten(first, half.size.toLong(), file.fd) { _, _, _ -> }
+            plan.checkpointWritten(first, half.size.toLong(), file.fd, half) { _, _, _ -> }
             file.seek(second.start)
             file.write(half)
-            plan.checkpointWritten(second, second.start + half.size, file.fd) { _, _, _ -> }
+            plan.checkpointWritten(second, second.start + half.size, file.fd, half) { _, _, _ -> }
         }
         val persisted = DownloadSegments.open(temp, large)
         assertEquals(listOf(half.size.toLong(), second.start + half.size), persisted.segments.map { it.nextOffset })
         val before = DownloadSegments.checkpoint(temp).readBytes()
+        val remainder = ByteArray((first.endExclusive - first.writtenOffset).toInt())
         assertThrows(IOException::class.java) {
-            plan.checkpointWritten(first, first.endExclusive, java.io.FileDescriptor()) { _, _, _ -> fail() }
+            plan.checkpointWritten(first, first.endExclusive, java.io.FileDescriptor(), remainder) { _, _, _ -> fail() }
         }
         assertArrayEquals(before, DownloadSegments.checkpoint(temp).readBytes())
         assertEquals(persisted.snapshot(), plan.snapshot())
@@ -129,7 +140,10 @@ class DownloadSegmentsRecoveryTest {
 
 internal fun DownloadSegments.saveTestOffset(temp: File, segment: DownloadSegment, offset: Long) {
     java.io.RandomAccessFile(temp, "rw").use { file ->
-        checkpointWritten(segment, offset, file.fd) { _, _, _ -> }
+        file.seek(segment.writtenOffset)
+        val bytes = ByteArray((offset - segment.writtenOffset).toInt())
+        file.readFully(bytes)
+        checkpointWritten(segment, offset, file.fd, bytes) { _, _, _ -> }
         flush(file.fd) { _, _, _ -> }
     }
 }

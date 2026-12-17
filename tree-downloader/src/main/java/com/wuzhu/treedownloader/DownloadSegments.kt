@@ -8,9 +8,14 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.UTFDataFormatException
 import java.util.Collections
+import java.util.zip.CRC32
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 
 internal class DownloadSegment(val start: Long, val endExclusive: Long, var nextOffset: Long) {
     var writtenOffset = nextOffset
+    val writtenCrc = CRC32()
+    var committedCrc = 0
 }
 
 internal data class Representation(val url: String, val etag: String, val size: Long)
@@ -49,11 +54,14 @@ internal class DownloadSegments private constructor(
 
     @Synchronized
     fun checkpointWritten(
-        segment: DownloadSegment, offset: Long, fd: FileDescriptor,
+        segment: DownloadSegment, offset: Long, fd: FileDescriptor, buffer: ByteArray,
         progress: (Long, Long, SegmentProgress) -> Unit,
     ) {
         checkpointFailure?.let { throw it }
-        pendingBytes += offset - segment.writtenOffset
+        val count = offset - segment.writtenOffset
+        require(count in 1..buffer.size.toLong())
+        segment.writtenCrc.update(buffer, 0, count.toInt())
+        pendingBytes += count
         segment.writtenOffset = offset
         if (offset != segment.endExclusive && pendingBytes < 1024 * 1024 &&
             System.nanoTime() - lastSync < 500_000_000L) return
@@ -68,7 +76,10 @@ internal class DownloadSegments private constructor(
             fd.sync()
             save(includeWrites = true)
         }
-        segments.forEach { it.nextOffset = it.writtenOffset }
+        segments.forEach {
+            it.nextOffset = it.writtenOffset
+            it.committedCrc = it.writtenCrc.value.toInt()
+        }
         pendingBytes = 0
         lastSync = System.nanoTime()
         progress(downloaded, version.size, snapshot())
@@ -95,14 +106,40 @@ internal class DownloadSegments private constructor(
                 out.writeLong(segment.start)
                 out.writeLong(segment.endExclusive)
                 out.writeLong(if (includeWrites) segment.writtenOffset else segment.nextOffset)
+                out.writeInt(if (includeWrites) segment.writtenCrc.value.toInt() else segment.committedCrc)
             }
             out.writeChecksum(newChecksum)
         }
     }
 
+    // Rebuild the rolling CRC from durable bytes only. A damaged range restarts independently.
+    private fun verifyRanges(temp: File, job: Job?) {
+        val buffer = ByteArray(64 * 1024)
+        temp.inputStream().use { input ->
+            for (segment in segments) {
+                var remaining = segment.nextOffset - segment.start
+                if (remaining == 0L) continue
+                input.channel.position(segment.start)
+                while (remaining > 0) {
+                    job?.ensureActive()
+                    val count = input.read(buffer, 0, minOf(remaining, buffer.size.toLong()).toInt())
+                    if (count < 0) throw EOFException("校验断点时临时文件提前结束")
+                    segment.writtenCrc.update(buffer, 0, count)
+                    remaining -= count
+                }
+                if (segment.writtenCrc.value.toInt() != segment.committedCrc) {
+                    segment.nextOffset = segment.start
+                    segment.writtenOffset = segment.start
+                    segment.writtenCrc.reset()
+                    segment.committedCrc = 0
+                }
+            }
+        }
+    }
+
     companion object {
-        private const val MAGIC = 0x52585332
-        // Each entry costs 24 bytes on disk. Bound the plan for extremely small requested ranges.
+        private const val MAGIC = 0x52585333
+        // Each entry costs 28 bytes on disk. Bound the plan for extremely small requested ranges.
         private const val MAX_PLAN_ENTRIES = 65536
 
         fun checkpoint(temp: File) = File(temp.path + ".ranges")
@@ -115,6 +152,7 @@ internal class DownloadSegments private constructor(
         fun open(
             temp: File, version: Representation,
             segmentSizeBytes: Long = DownloadConfig().segmentSizeBytes, checksum: FileChecksum? = null,
+            job: Job? = null,
         ): DownloadSegments {
             val file = checkpoint(temp)
             val saved = file.openIfPresent()?.use { stream ->
@@ -134,7 +172,11 @@ internal class DownloadSegments private constructor(
                     null
                 }
             }
-            if (saved != null) return saved.also { it.remember(checksum) }
+            if (saved != null) {
+                saved.verifyRanges(temp, job)
+                saved.remember(checksum)
+                return saved
+            }
             discard(temp)
             RandomAccessFile(temp, "rw").use {
                 it.setLength(0)
@@ -161,6 +203,7 @@ internal class DownloadSegments private constructor(
             var expected = 0L
             val ranges = List(count) {
                 val range = DownloadSegment(input.readLong(), input.readLong(), input.readLong())
+                range.committedCrc = input.readInt()
                 if (range.start != expected || range.endExclusive <= expected || range.endExclusive > version.size ||
                     range.nextOffset !in expected..range.endExclusive ||
                     (range.nextOffset > expected && range.nextOffset > length)) return null
