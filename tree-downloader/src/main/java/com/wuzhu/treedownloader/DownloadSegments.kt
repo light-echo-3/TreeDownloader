@@ -205,10 +205,11 @@ internal class DownloadSegments private constructor(
                 val range = DownloadSegment(input.readLong(), input.readLong(), input.readLong())
                 range.committedCrc = input.readInt()
                 if (range.start != expected || range.endExclusive <= expected || range.endExclusive > version.size ||
-                    range.nextOffset !in expected..range.endExclusive ||
-                    (range.nextOffset > expected && range.nextOffset > length)) return null
+                    range.nextOffset !in expected..range.endExclusive) return null
                 expected = range.endExclusive
-                range
+                // Truncation invalidates only ranges whose committed bytes no longer fit.
+                if (range.nextOffset > length) DownloadSegment(range.start, range.endExclusive, range.start)
+                else range
             }
             if (expected != version.size) return null
             val plan = DownloadSegments(file, version, ranges)

@@ -3,6 +3,7 @@ package com.wuzhu.treedownloader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -191,5 +192,123 @@ class ReentrantDownloadTest {
         assertEquals(NodeState.Paused, child.getState())
         assertFalse(states.dropWhile { it != NodeState.Paused }.contains(NodeState.Running))
         assertEquals(0, server.requestCount)
+    }
+
+    @Test fun restartingParentWhileRemovingTaskSkipsDyingTask() = runBlocking {
+        restartDuringRemoval(removeBranch = false)
+    }
+
+    @Test fun restartingParentWhileRemovingBranchSkipsDyingBranch() = runBlocking {
+        restartDuringRemoval(removeBranch = true)
+    }
+
+    private suspend fun restartDuringRemoval(removeBranch: Boolean) = coroutineScope {
+        val owner = if (removeBranch) root.addGroup("branch") else root
+        val child = task("removed", owner)
+        val sibling = task("remaining")
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+        server.enqueue(MockResponse().setBody("ok"))
+        val job = child.start()
+        assertNotNull(server.takeRequest(3, TimeUnit.SECONDS))
+        launch(Dispatchers.Unconfined) {
+            child.snapshot.first { it.state == NodeState.Paused }
+            root.start()
+        }
+        if (removeBranch) owner.destroy() else child.destroy()
+        job.join()
+        withTimeout(3000) { sibling.snapshot.first { it.state == NodeState.Completed } }
+        assertEquals(listOf(sibling), root.children)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun parentStartOverridesPauseOfEarlierAndLaterDescendants() = runBlocking {
+        val before = root.addGroup("before")
+        val first = task("first", before)
+        val middle = task("middle")
+        val after = root.addGroup("after").addGroup("nested")
+        val last = task("last", after)
+        repeat(4) { server.enqueue(MockResponse().setBody("ok")) }
+        launch(Dispatchers.Unconfined) {
+            middle.snapshot.first { it.state == NodeState.Queued }
+            before.stop()
+            first.stop()
+            middle.stop()
+            after.stop()
+        }
+        root.start()
+        val added = task("added", after)
+        withTimeout(3000) {
+            for (child in listOf(first, middle, last, added)) {
+                child.snapshot.first { it.state == NodeState.Completed }
+            }
+        }
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test fun parentStopRejectsReentrantStartsAndAllowsIndependentControlAfterReturn() = runBlocking {
+        val branch = root.addGroup("before")
+        val first = task("first", branch)
+        val middle = task("middle")
+        val after = root.addGroup("after").addGroup("nested")
+        val last = task("last", after)
+        repeat(2) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) }
+        first.start()
+        middle.start()
+        repeat(2) { assertNotNull(server.takeRequest(3, TimeUnit.SECONDS)) }
+        lateinit var blocked: Job
+        launch(Dispatchers.Unconfined) {
+            middle.snapshot.first { it.state == NodeState.Paused }
+            branch.start()
+            first.start()
+            after.start()
+            blocked = last.start()
+        }
+        root.stop()
+        assertTrue(blocked.isCancelled)
+        assertEquals(NodeState.Paused, first.getState())
+        assertEquals(NodeState.Paused, middle.getState())
+        assertEquals(NodeState.Idle, last.getState())
+        assertEquals(NodeState.Idle, task("added", after).getState())
+        assertEquals(2, server.requestCount)
+
+        repeat(2) { server.enqueue(MockResponse().setBody("ok")) }
+        branch.start()
+        last.download()
+        withTimeout(3000) { first.snapshot.first { it.state == NodeState.Completed } }
+        assertEquals(NodeState.Completed, last.getState())
+        assertEquals(NodeState.Paused, middle.getState())
+    }
+
+    @Test fun parentStartResumesManuallyPausedTaskAndBranch() = runBlocking {
+        val direct = task("direct")
+        val branch = root.addGroup("branch")
+        val nested = task("nested", branch)
+        repeat(2) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) }
+        root.start()
+        repeat(2) { assertNotNull(server.takeRequest(3, TimeUnit.SECONDS)) }
+        direct.stop()
+        branch.stop()
+        assertEquals(NodeState.Paused, root.getState())
+        repeat(2) { server.enqueue(MockResponse().setBody("ok")) }
+        root.start()
+        withTimeout(3000) { root.snapshot.first { it.state == NodeState.Completed } }
+        assertEquals(NodeState.Completed, direct.getState())
+        assertEquals(NodeState.Completed, nested.getState())
+    }
+
+    @Test fun branchControlDoesNotBlockSiblingOrPersistAfterReturn() = runBlocking {
+        val branch = root.addGroup("branch")
+        val first = task("first", branch)
+        val sibling = task("sibling")
+        repeat(2) { server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)) }
+        launch(Dispatchers.Unconfined) {
+            first.snapshot.first { it.state == NodeState.Queued }
+            sibling.start()
+        }
+        branch.start()
+        repeat(2) { assertNotNull(server.takeRequest(3, TimeUnit.SECONDS)) }
+        first.stop()
+        assertEquals(NodeState.Paused, branch.getState())
+        assertEquals(NodeState.Running, sibling.getState())
     }
 }

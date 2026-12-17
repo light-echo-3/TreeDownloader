@@ -75,6 +75,17 @@ class DownloadTask internal constructor(
     /** 返回任务持有的 Job。正在执行时复用 Job；已完成任务在 IO 线程复验本地文件。 */
     fun start(): Job = synchronized(tree) {
         check(!isDestroyed) { "任务已销毁" }
+        if (parent?.activeControl() == false) return Job().apply { cancel() }
+        startLocked()
+    }
+
+    /** 父组持有树锁，销毁中的任务可能尚未从父组移除。 */
+    internal fun setStarted(start: Boolean) {
+        if (isDestroyed) return
+        if (start) startLocked() else stopLocked()
+    }
+
+    private fun startLocked(): Job {
         val previous = lastRun
         val state = getState()
         if (previous != null && state in activeStates && !previous.isCancelled) return previous
@@ -122,7 +133,7 @@ class DownloadTask internal constructor(
             if (lastRun === job && !job.isCancelled) currentSegments.value = SegmentProgress.Pending
         }
         job.start()
-        job
+        return job
     }
 
     /** 启动或加入同一次下载。取消等待者只结束等待，暂停传输使用 stop()。 */
@@ -132,6 +143,10 @@ class DownloadTask internal constructor(
     }
 
     fun stop(): Unit = synchronized(tree) {
+        if (parent?.activeControl() != true) stopLocked()
+    }
+
+    private fun stopLocked() {
         if (getState() !in activeStates) return
         val running = lastRun
         setState(NodeState.Paused)
@@ -141,7 +156,7 @@ class DownloadTask internal constructor(
     fun destroy() = synchronized(tree) {
         if (isDestroyed) return@synchronized
         isDestroyed = true
-        stop()
+        stopLocked()
         if (pendingRuns == 0) tree.destinations.remove(destination)
         val group = parent
         parent = null

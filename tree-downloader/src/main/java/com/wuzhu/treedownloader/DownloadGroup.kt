@@ -68,7 +68,7 @@ class DownloadGroup internal constructor(
     private val headers = mutableMapOf<String, String>()
     private var warmup: Job? = null
     private var started = false
-    private var command = 0L
+    private var controlling = false
     private var destroyed = false
     private var containsTasks = false
 
@@ -95,7 +95,7 @@ class DownloadGroup internal constructor(
             task.client = client
             task.addHeaders(headers)
             members.add(task)
-            if (started) task.start() else includePendingTask(queued = false)
+            if (activeControl() ?: started) task.start() else includePendingTask(queued = false)
             task
         }
     }
@@ -134,32 +134,46 @@ class DownloadGroup internal constructor(
         check(startIfAlive()) { "下载组已销毁" }
     }
 
+    // Only synchronous callbacks can reenter the tree lock during a traversal.
+    // The outermost controlling ancestor covers even branches already visited.
+    internal fun activeControl(): Boolean? =
+        parent?.activeControl() ?: if (controlling) started else null
+
     internal fun startIfAlive(): Boolean = synchronized(tree) {
         if (destroyed) return false
-        warmup?.cancel()
-        started = true
-        val startCommand = ++command
-        for (child in members.toList()) {
-            if (command != startCommand) break
-            if (child.parent !== this) continue
-            when (child) {
-                is DownloadGroup -> child.start()
-                is DownloadTask -> child.start()
-            }
-        }
+        control(true)
         true
     }
 
     fun stop(): Unit = synchronized(tree) {
+        if (!destroyed) control(false)
+    }
+
+    private fun control(start: Boolean) {
+        if (parent?.activeControl() != null) return
+        if (controlling) {
+            // Reversing the command on this same group interrupts its original traversal.
+            if (started != start) setStarted(start)
+            return
+        }
+        controlling = true
+        try {
+            setStarted(start)
+        } finally {
+            controlling = false
+        }
+    }
+
+    private fun setStarted(start: Boolean) {
+        if (destroyed) return
+        started = start
         warmup?.cancel()
-        started = false
-        val stopCommand = ++command
         for (child in members.toList()) {
-            if (command != stopCommand) break
+            if (destroyed || started != start) break
             if (child.parent !== this) continue
             when (child) {
-                is DownloadTask -> child.stop()
-                is DownloadGroup -> child.stop()
+                is DownloadGroup -> child.setStarted(start)
+                is DownloadTask -> child.setStarted(start)
             }
         }
     }
@@ -168,7 +182,6 @@ class DownloadGroup internal constructor(
         if (destroyed) return
         if (parent == null) Downloader.unregister(this)
         destroyed = true
-        command++
         warmup?.cancel()
         started = false
         for (child in members.toList()) {

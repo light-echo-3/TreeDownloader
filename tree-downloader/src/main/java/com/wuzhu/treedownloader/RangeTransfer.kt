@@ -17,6 +17,9 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.EOFException
 
+// Only accept strong validators that OkHttp can send back as request headers.
+internal val STRONG_ETAG = Regex(""""[!#-~]*"""")
+
 internal data class RemoteFile(val url: String, val etag: String?, val size: Long?, val checksum: FileChecksum?) {
     fun confirmedChecksum(saved: PublishedFile?): FileChecksum? {
         if (saved == null || url != saved.url || (size != null && size != saved.size)) return null
@@ -132,12 +135,12 @@ internal class RangeTransfer(
     }
 
     private fun metadata(response: Response, size: Long?, wholeBody: Boolean) = RemoteFile(
-        response.request().url().toString(), response.header("ETag")?.takeIf(STRONG_ETAG::matches),
+        response.request().url().toString(), response.headers("ETag").singleOrNull()?.takeIf(STRONG_ETAG::matches),
         size, FileChecksum.from(response, wholeBody),
     )
 
     private suspend fun receiveFirstRange(job: Job, response: Response): Probe.Full {
-        val match = WHOLE_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: throw UnsafeRange()
+        val match = WHOLE_RANGE.matchEntire(response.headers("Content-Range").singleOrNull().orEmpty()) ?: throw UnsafeRange()
         val size = match.groupValues[2].toLongOrNull() ?: throw UnsafeRange()
         if (size <= 0 || match.groupValues[1].toLongOrNull() != size - 1) throw UnsafeRange()
         val meta = metadata(response, size, true)
@@ -150,7 +153,7 @@ internal class RangeTransfer(
     }
 
     private fun probe(response: Response, saved: PublishedFile?): Probe {
-        val range = PROBE_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: throw UnsafeRange()
+        val range = PROBE_RANGE.matchEntire(response.headers("Content-Range").singleOrNull().orEmpty()) ?: throw UnsafeRange()
         val size = range.groupValues[1].toLongOrNull() ?: throw UnsafeRange()
         if (size <= 0 || !identity(response)) throw UnsafeRange()
         val body = response.body() ?: throw UnsafeRange()
@@ -216,8 +219,8 @@ internal class RangeTransfer(
     private fun rangeBody(response: Response, version: Representation, start: Long, endExclusive: Long): ResponseBody {
         val body = response.body() ?: throw UnsafeRange()
         val expected = "bytes $start-${endExclusive - 1}/${version.size}"
-        if (response.request().url().toString() != version.url || response.header("ETag") != version.etag ||
-            !expected.equals(response.header("Content-Range"), ignoreCase = true) || !identity(response) ||
+        if (response.request().url().toString() != version.url || response.headers("ETag").singleOrNull() != version.etag ||
+            !expected.equals(response.headers("Content-Range").singleOrNull(), ignoreCase = true) || !identity(response) ||
             (body.contentLength() >= 0 && body.contentLength() != endExclusive - start)) throw UnsafeRange()
         return body
     }
@@ -303,13 +306,14 @@ internal class RangeTransfer(
         }
     }
 
-    private fun identity(response: Response) = response.header("Content-Encoding", "identity").equals("identity", true)
+    private fun identity(response: Response) = response.headers("Content-Encoding").all { value ->
+        value.split(',').all { it.trim().equals("identity", ignoreCase = true) }
+    }
 
     companion object {
         private const val PROGRESS_BYTES = 256 * 1024
         private const val PROGRESS_NANOS = 100_000_000L
         private val WHOLE_RANGE = Regex("""bytes 0-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
         private val PROBE_RANGE = Regex("""bytes 0-0/(\d+)""", RegexOption.IGNORE_CASE)
-        private val STRONG_ETAG = Regex(""""[!#-~\u0080-\u00ff]*"""")
     }
 }

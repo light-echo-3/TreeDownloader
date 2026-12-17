@@ -100,12 +100,16 @@ class PublishedFileTest {
         assertEquals(server.url("/other").toString(), PublishedFile.read(temp)!!.url)
     }
 
-    @Test fun damagedRangeIsDownloadedAgainWithoutDiscardingValidSibling() = runBlocking {
+    private fun saveTwoCompletedRanges() {
         temp.parentFile!!.mkdirs()
         val version = Representation(server.url("/asset").toString(), tag, 9)
         val plan = DownloadSegments.open(temp, version, segmentSizeBytes = 5)
         temp.writeText(payload)
         for (segment in plan.segments) plan.saveTestOffset(temp, segment, segment.endExclusive)
+    }
+
+    @Test fun damagedRangeIsDownloadedAgainWithoutDiscardingValidSibling() = runBlocking {
+        saveTwoCompletedRanges()
         RandomAccessFile(temp, "rw").use { it.writeBytes("XX") }
         server.enqueue(range(0, 0))
         server.enqueue(range(0, 4))
@@ -251,5 +255,101 @@ class PublishedFileTest {
             download(path = "/another")
             assertNull(server.takeRequest().getHeader("If-None-Match"))
         }
+    }
+
+    @Test fun malformedStoredValidatorDoesNotBlockFreshDownload() = runBlocking {
+        target.writeText(payload)
+        temp.parentFile!!.mkdirs()
+        val url = server.url("/asset").toString()
+        PublishedFile(url, "\"bad\nvalue\"", 9, FileChecksum.Md5(digest.base64())).save(temp)
+        server.enqueue(MockResponse().setBody("new bytes").setHeader("ETag", tag))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals("new bytes", target.readText())
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+        assertEquals(tag, PublishedFile.read(temp)!!.etag)
+    }
+
+    @Test fun truncatedTailKeepsVerifiedPrefixWhenResuming() = runBlocking {
+        saveTwoCompletedRanges()
+        RandomAccessFile(temp, "rw").use { it.setLength(7) }
+
+        server.enqueue(range(0, 0))
+        server.enqueue(range(5, 8))
+        server.enqueue(MockResponse().setBody(payload)) // Detect an unnecessary full fallback.
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals(payload, target.readText())
+        server.takeRequest()
+        assertEquals("bytes=5-8", server.takeRequest().getHeader("Range"))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun trailingIdentityDoesNotHideAnEncodedBody() = runBlocking {
+        target.writeText("original")
+        server.enqueue(MockResponse().addHeader("Content-Encoding", "gzip")
+            .addHeader("Content-Encoding", "identity").setBody("encoded bytes"))
+        assertTrue(download().getState() is NodeState.Failed)
+        assertEquals("original", target.readText())
+    }
+
+    @Test fun conflictingRangeHeadersRequireFreshFullResponse() = runBlocking {
+        server.enqueue(range(0, 8).removeHeader("Content-Range")
+            .addHeader("Content-Range", "bytes 9-17/18")
+            .addHeader("Content-Range", "bytes 0-8/9"))
+        server.enqueue(MockResponse().setBody("full response"))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals("full response", target.readText())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun conflictingTagsCannotConfirmCachedFile() = runBlocking {
+        server.enqueue(MockResponse().setHeader("ETag", tag).setBody(payload))
+        download()
+        server.enqueue(MockResponse().setResponseCode(304)
+            .addHeader("ETag", "\"different\"").addHeader("ETag", tag))
+        server.enqueue(MockResponse().setBody("updated"))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals("updated", target.readText())
+    }
+
+    @Test fun conflictingWholeFileDigestsCannotPublish() = runBlocking {
+        target.writeText("original")
+        server.enqueue(MockResponse().setBody(payload)
+            .addHeader("Content-MD5", ByteString.encodeUtf8("other").md5().base64())
+            .addHeader("Content-MD5", digest.base64()))
+        assertTrue(download().getState() is NodeState.Failed)
+        assertEquals("original", target.readText())
+    }
+
+    @Test fun conflictingWholeFileCrcValuesCannotPublish() = runBlocking {
+        target.writeText("original")
+        server.enqueue(MockResponse().setBody(payload)
+            .addHeader(OssCrc64.HEADER, "0")
+            .addHeader(OssCrc64.HEADER, "11051210869376104954"))
+        assertTrue(download().getState() is NodeState.Failed)
+        assertEquals("original", target.readText())
+    }
+
+    @Test fun malformedCheckpointMd5IsRebuiltOnFirstRetry() = runBlocking {
+        temp.parentFile!!.mkdirs()
+        val version = Representation(server.url("/asset").toString(), tag, 9)
+        val plan = DownloadSegments.open(temp, version, checksum = FileChecksum.Md5("not!base64"))
+        temp.writeText(payload)
+        plan.saveTestOffset(temp, plan.segments.single(), 9)
+        server.enqueue(range(0, 0))
+        server.enqueue(range(0, 8).setHeader("Content-MD5", digest.base64()))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals(payload, target.readText())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun shortDigestCannotAuthorizeConditionalRequest() = runBlocking {
+        target.writeText(payload)
+        temp.parentFile!!.mkdirs()
+        val url = server.url("/asset").toString()
+        PublishedFile(url, tag, 9, FileChecksum.Md5("YQ==")).save(temp)
+        server.enqueue(MockResponse().setBody("updated").setHeader("ETag", tag))
+        assertEquals(NodeState.Completed, download().getState())
+        assertNull(server.takeRequest().getHeader("If-None-Match"))
+        assertEquals("updated", target.readText())
     }
 }

@@ -18,11 +18,14 @@ internal sealed class FileChecksum {
     companion object {
         fun from(response: Response, wholeBody: Boolean): FileChecksum? {
             if (wholeBody) {
-                response.header("Content-MD5")?.takeIf { it.isNotBlank() }?.let { return Md5(it) }
+                val digests = response.headers("Content-MD5").distinct()
+                if (digests.size > 1) throw IOException("响应包含冲突的 Content-MD5")
+                digests.singleOrNull()?.takeIf { it.isNotBlank() }?.let { return Md5(it) }
             }
-            return response.header(OssCrc64.HEADER)?.let { header ->
-                Crc64(header.takeIf { it.all { c -> c in '0'..'9' } }?.toULongOrNull())
-            }
+            val values = response.headers(OssCrc64.HEADER)
+            if (values.isEmpty()) return null
+            val crc = values.distinct().singleOrNull()?.takeIf { it.all { c -> c in '0'..'9' } }
+            return Crc64(crc?.toULongOrNull())
         }
 
         fun merge(current: FileChecksum?, incoming: FileChecksum?): FileChecksum? = when {

@@ -1,5 +1,6 @@
 package com.wuzhu.treedownloader
 
+import okio.ByteString
 import java.io.*
 
 /** The same sidecar contains either a resumable plan or proof of a published file. */
@@ -24,6 +25,7 @@ internal data class PublishedFile(val url: String, val etag: String?, val size: 
                     if (input.readInt() != MAGIC) return null
                     val url = input.readUTF()
                     val etag = input.readUTF().ifEmpty { null }
+                    if (etag != null && !STRONG_ETAG.matches(etag)) return null
                     val size = input.readLong()
                     val checksum = input.readChecksum() ?: return null
                     if (size < 0 || checksum == FileChecksum.Crc64(null) || input.read() != -1) return null
@@ -61,7 +63,11 @@ internal fun DataOutputStream.writeChecksum(value: FileChecksum?) {
 internal fun DataInputStream.readChecksum(): FileChecksum? = when (readUnsignedByte()) {
     0 -> null
     1 -> FileChecksum.Crc64(readLong().toULong())
-    2 -> FileChecksum.Md5(readUTF())
+    2 -> {
+        val digest = readUTF()
+        if (ByteString.decodeBase64(digest)?.size() != 16) throw InvalidRecord()
+        FileChecksum.Md5(digest)
+    }
     3 -> FileChecksum.Crc64(null)
     else -> throw InvalidRecord()
 }
