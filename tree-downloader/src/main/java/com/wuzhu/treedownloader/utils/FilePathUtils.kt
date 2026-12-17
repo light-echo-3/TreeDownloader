@@ -6,7 +6,7 @@ import java.io.File
 object FilePathUtils {
     internal const val WORK_DIR = ".treedownloader"
 
-    /** One destination has one record, including when a later caller supplies a different MD5. */
+    /** 每个目标文件只对应一份记录，后续传入不同的 MD5 也沿用该记录。 */
     @Suppress("UNUSED_PARAMETER")
     @JvmStatic
     fun getTempFileName(localFileName: String, md5: String?): String {

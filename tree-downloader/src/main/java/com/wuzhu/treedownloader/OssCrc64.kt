@@ -9,7 +9,7 @@ import java.util.logging.Logger
 internal object OssCrc64 {
     const val HEADER = "x-oss-hash-crc64ecma"
 
-    // OSS uses CRC-64/XZ: reflected ECMA polynomial, initial and final XOR all ones.
+    // OSS 使用 CRC-64/XZ，采用反射形式的 ECMA 多项式，初始值和最终异或值均为全 1。
     private val table = LongArray(256) { index ->
         var value = index.toLong()
         repeat(8) {

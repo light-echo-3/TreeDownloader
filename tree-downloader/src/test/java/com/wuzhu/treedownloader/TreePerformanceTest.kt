@@ -77,7 +77,7 @@ class TreePerformanceTest {
         }
     }
 
-    @Test fun unchangedBranchSkipsRootRefreshAndChangedBranchScansRootOnce() {
+    @Test fun removingLastLeafDoesNotScanSiblings() {
         val members = CountingMembers()
         val root = DownloadGroup("root", DownloadTree(DownloadConfig()), null, null, members)
         try {
@@ -91,7 +91,7 @@ class TreePerformanceTest {
             assertEquals(NodeSnapshot(NodeState.Idle, 0, null), root.snapshot.value)
 
             second.destroy()
-            assertEquals(visitsAfterSetup + 2, members.visits)
+            assertEquals(visitsAfterSetup, members.visits)
             assertEquals(NodeSnapshot(NodeState.Idle, 0, 0), root.snapshot.value)
         } finally {
             root.destroy()
@@ -107,22 +107,20 @@ class TreePerformanceTest {
             val beforeAdd = members.visits
             val task = branch.addTask("http://example.invalid", File(folder.root, "file").path)
             assertEquals(beforeAdd, members.visits)
-            val publish = DownloadTask::class.java.getDeclaredMethod("publish", NodeSnapshot::class.java)
-                .apply { isAccessible = true }
             fun update(state: NodeState, bytes: Long, total: Long?, expectedVisits: Int) {
                 val snapshot = NodeSnapshot(state, bytes, total)
                 val before = members.visits
-                synchronized(tree) { publish.invoke(task, snapshot) }
+                tree.update { task.publish(snapshot) }
                 assertEquals(expectedVisits, members.visits - before)
                 assertEquals(snapshot, branch.snapshot.value)
                 assertEquals(snapshot, root.snapshot.value)
             }
             update(NodeState.Queued, 0, null, 0)
-            update(NodeState.Running, 0, null, 1)
+            update(NodeState.Running, 0, null, 0)
             update(NodeState.Running, 5, null, 0)
-            update(NodeState.Running, 6, 10, 1)
+            update(NodeState.Running, 6, 10, 0)
             update(NodeState.Running, 2, 10, 0)
-            update(NodeState.Completed, 10, 10, 1)
+            update(NodeState.Completed, 10, 10, 0)
             assertThrows(IllegalArgumentException::class.java) { root.addGroup("branch") }
         } finally {
             root.destroy()
@@ -145,6 +143,33 @@ class TreePerformanceTest {
             assertEquals(completed, root.snapshot.value)
             other.destroy()
             assertTrue(root.addGroup("other").children.isEmpty())
+        } finally {
+            root.destroy()
+        }
+    }
+
+    @Test fun wideGroupTransitionsAndRemovalsDoNotRescanSiblings() {
+        val members = CountingMembers()
+        val tree = DownloadTree(DownloadConfig())
+        val root = DownloadGroup("wide", tree, null, null, members)
+        try {
+            val tasks = List(1024) { root.addTask("http://example.invalid", File(folder.root, "$it").path) }
+            val before = members.visits
+            for (task in tasks) {
+                tree.update { task.publish(NodeSnapshot(NodeState.Running, 1, 2)) }
+                tree.update { task.publish(NodeSnapshot(NodeState.Completed, 2, 2)) }
+            }
+            assertEquals(NodeSnapshot(NodeState.Completed, 2048, 2048), root.snapshot.value)
+            val failures = List(2) { NodeState.Failed(IllegalStateException("failure $it")) }
+            failures.forEachIndexed { index, state ->
+                tree.update { tasks[index].publish(NodeSnapshot(state, 1, null)) }
+            }
+            assertTrue(root.getState() is NodeState.Failed)
+            tasks[0].destroy()
+            assertEquals(NodeSnapshot(failures[1], 2045, null), root.snapshot.value)
+            tasks[1].destroy()
+            assertEquals(NodeSnapshot(NodeState.Completed, 2044, 2044), root.snapshot.value)
+            assertEquals(before, members.visits)
         } finally {
             root.destroy()
         }

@@ -21,8 +21,8 @@ class TreeStartupBenchmark {
             val root = DownloadGroup("root", tree, null, null)
             val ready = CountDownLatch(1)
             val release = CountDownLatch(1)
-            // Occupy the serial start dispatcher so root.start() queues real jobs
-            // but no file check or HTTP request can advance a task to Running.
+            // 占住串行启动调度器，让 root.start() 将真实任务加入队列，
+            // 同时阻止文件检查或 HTTP 请求将任务推进到 Running 状态。
             tree.scope.launch(tree.starts) {
                 ready.countDown()
                 release.await()

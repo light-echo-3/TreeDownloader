@@ -48,7 +48,7 @@ class PublishedFileTest {
         assertEquals(FileChecksum.Md5(digest.base64()), record.checksum)
         assertFalse(DownloadSegments.checkpoint(temp).readText(Charsets.ISO_8859_1).contains("private-token"))
 
-        server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", tag)
+        server.enqueue(MockResponse().setResponseCode(304).removeHeader("Content-Length").setHeader("ETag", tag)
             .setHeader(OssCrc64.HEADER, "11051210869376104954"))
         assertEquals(SegmentProgress.Cached, download("private-token-two").segmentProgress.value)
         val check = server.takeRequest()
@@ -88,7 +88,7 @@ class PublishedFileTest {
         assertEquals(server.url("/first").toString(), PublishedFile.read(temp)!!.url)
         target.writeText("bad bytes")
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/first"))
-        server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", tag))
+        server.enqueue(MockResponse().setResponseCode(304).removeHeader("Content-Length").setHeader("ETag", tag))
         server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/first"))
         server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
         assertEquals(NodeState.Completed, download().getState())
@@ -137,7 +137,7 @@ class PublishedFileTest {
     @Test fun missingCompletionRecordAfterRenameRecoversWithoutTrustingTheTarget() = runBlocking {
         temp.parentFile!!.mkdirs()
         val staging = File(DownloadSegments.checkpoint(temp).path + ".new")
-        assertTrue(staging.mkdir()) // Simulate an I/O failure between publication and recording it.
+        assertTrue(staging.mkdir()) // 模拟文件已发布但尚未写入记录时发生的 IO 错误。
         server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
         target.writeText("previous")
         assertEquals(NodeState.Completed, download().getState())
@@ -171,7 +171,7 @@ class PublishedFileTest {
         assertEquals(FileChecksum.Crc64(crc.toULong()), PublishedFile.read(temp)!!.checksum)
         server.enqueue(range(0, 0).removeHeader("ETag").setHeader(OssCrc64.HEADER, crc))
         assertEquals(SegmentProgress.Cached, download("rotated").segmentProgress.value)
-        server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", "W/\"one\""))
+        server.enqueue(MockResponse().setResponseCode(304).removeHeader("Content-Length").setHeader("ETag", "W/\"one\""))
         server.enqueue(MockResponse().setBody("new bytes"))
         assertEquals(NodeState.Completed, download().getState())
         assertEquals("new bytes", target.readText())
@@ -204,7 +204,7 @@ class PublishedFileTest {
         server.enqueue(MockResponse().setBody(payload))
         val job = child.start()
         try {
-            // The staging FIFO blocks the record writer after rename until a reader opens it.
+            // 重命名后，写入记录的线程会阻塞在临时命名管道上，直到读端打开。
             withTimeout(5000) { while (!target.isFile) delay(5) }
             child.stop()
         } finally {
@@ -275,7 +275,7 @@ class PublishedFileTest {
 
         server.enqueue(range(0, 0))
         server.enqueue(range(5, 8))
-        server.enqueue(MockResponse().setBody(payload)) // Detect an unnecessary full fallback.
+        server.enqueue(MockResponse().setBody(payload)) // 用于检测是否意外回退到全量下载。
         assertEquals(NodeState.Completed, download().getState())
         assertEquals(payload, target.readText())
         server.takeRequest()
@@ -304,7 +304,7 @@ class PublishedFileTest {
     @Test fun conflictingTagsCannotConfirmCachedFile() = runBlocking {
         server.enqueue(MockResponse().setHeader("ETag", tag).setBody(payload))
         download()
-        server.enqueue(MockResponse().setResponseCode(304)
+        server.enqueue(MockResponse().setResponseCode(304).removeHeader("Content-Length")
             .addHeader("ETag", "\"different\"").addHeader("ETag", tag))
         server.enqueue(MockResponse().setBody("updated"))
         assertEquals(NodeState.Completed, download().getState())
@@ -351,5 +351,50 @@ class PublishedFileTest {
         assertEquals(NodeState.Completed, download().getState())
         assertNull(server.takeRequest().getHeader("If-None-Match"))
         assertEquals("updated", target.readText())
+    }
+
+    @Test fun conflictingLengthsNeverReplaceTarget() = runBlocking {
+        for (value in listOf("3", "9, 3", "-1", "invalid")) {
+            target.writeText("original")
+            server.enqueue(MockResponse().setBody(payload).addHeader("Content-Length", value))
+            assertTrue(download().getState() is NodeState.Failed)
+            assertEquals("original", target.readText())
+        }
+    }
+
+    @Test fun notModifiedWithDifferentLengthCannotValidateCache() = runBlocking {
+        server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
+        download()
+        server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", tag)
+            .setHeader("Content-Length", "6"))
+        server.enqueue(MockResponse().setBody("abcdef"))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals("abcdef", target.readText())
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test fun conflictingRangeLengthsCannotReplaceTarget() = runBlocking {
+        target.writeText("original")
+        server.enqueue(range(0, 0))
+        server.enqueue(range(0, 8).removeHeader("Content-Length")
+            .addHeader("Content-Length", "3").addHeader("Content-Length", "9"))
+        val task = DownloadTask(server.url("/asset").toString(), target.path,
+            config = DownloadConfig(segmentSizeBytes = 9))
+        task.download()
+        assertTrue(task.getState() is NodeState.Failed)
+        assertEquals("original", target.readText())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun notModifiedWithMatchingLengthReusesVerifiedFile() = runBlocking {
+        server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
+        download()
+        server.enqueue(MockResponse().setResponseCode(304).setHeader("ETag", tag)
+            .setHeader("Content-Length", payload.length))
+        server.enqueue(MockResponse().setResponseCode(500))
+        val cached = download()
+        assertEquals(NodeState.Completed, cached.getState())
+        assertEquals(SegmentProgress.Cached, cached.segmentProgress.value)
+        assertEquals(2, server.requestCount)
     }
 }

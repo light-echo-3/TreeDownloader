@@ -3,7 +3,7 @@ package com.wuzhu.treedownloader
 import okio.ByteString
 import java.io.*
 
-/** The same sidecar contains either a resumable plan or proof of a published file. */
+/** 同一份附属文件用于保存续传计划或已发布文件的校验记录。 */
 internal data class PublishedFile(val url: String, val etag: String?, val size: Long, val checksum: FileChecksum) {
     fun save(temp: File) = writeRecord(DownloadSegments.checkpoint(temp)) { out ->
         out.writeInt(MAGIC)
@@ -86,8 +86,8 @@ internal fun writeRecord(record: File, write: (DataOutputStream) -> Unit) {
 internal fun File.openIfPresent(): FileInputStream? = try {
     inputStream()
 } catch (error: FileNotFoundException) {
-    // java.io uses this exception for missing files, access failures and directories.
-    // A successful parent listing can confirm absence without truncating either file.
+    // 文件不存在、访问失败或路径指向目录时，java.io 都可能抛出此异常。
+    // 成功列出父目录即可确认文件是否不存在，无需截断任何文件。
     if (exists()) throw error
     val names = absoluteFile.parentFile?.list() ?: throw error
     if (name in names) throw error

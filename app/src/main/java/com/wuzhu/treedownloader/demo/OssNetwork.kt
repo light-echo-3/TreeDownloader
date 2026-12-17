@@ -40,7 +40,7 @@ internal object OssNetwork {
             val body = response.body()
             if (trace == null || body == null || !response.isSuccessful || body.contentLength() == 0L) response
             else {
-                // In OkHttp 3.11 responseBodyStart fires before the first read can block.
+                // 在 OkHttp 3.11 中，responseBodyStart 在首次读取可能阻塞之前触发。
                 val source = object : ForwardingSource(body.source()) {
                     private var reported = false
                     override fun read(sink: Buffer, byteCount: Long): Long {

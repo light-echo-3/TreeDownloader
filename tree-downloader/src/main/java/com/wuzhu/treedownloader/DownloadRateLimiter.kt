@@ -4,7 +4,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** One shared clock for all file-body readers in a download tree. */
+/** 整棵下载树中读取文件内容的协程共用一个限速时钟。 */
 internal class DownloadRateLimiter(private val bytesPerSecond: Long) {
     val bufferSize = (bytesPerSecond / 10).coerceIn(1L, DEFAULT_BUFFER_SIZE.toLong()).toInt()
     private val mutex = Mutex()
@@ -14,12 +14,12 @@ internal class DownloadRateLimiter(private val bytesPerSecond: Long) {
         if (bytes == 0) return
         mutex.withLock {
             val now = System.nanoTime()
-            // Retain at most 10 ms of credit for scheduler jitter after a delay or an idle period.
+            // 延迟或空闲后最多保留 10 毫秒的额度，以补偿调度抖动。
             val credit = (now - chargedThrough).coerceAtMost(10_000_000L)
             val cost = (bytes * 1_000_000_000L - 1) / bytesPerSecond + 1
             val waitNanos = cost - credit
             if (waitNanos > 0) delay((waitNanos + 999_999L) / 1_000_000L)
-            // A cancelled reader releases the mutex without charging subsequent readers.
+            // 读取协程被取消时会释放互斥锁，不会占用后续协程的额度。
             chargedThrough = now + waitNanos
         }
     }

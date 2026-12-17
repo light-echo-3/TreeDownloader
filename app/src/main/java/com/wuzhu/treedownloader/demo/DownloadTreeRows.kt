@@ -20,7 +20,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import java.io.File
 
-/** Each expanded directory owns the collectors for its visible children. */
+/** 每个展开的目录负责订阅其可见子节点的状态。 */
 internal class DownloadTreeRows(
     private val tree: LinearLayout,
     private val expandedPaths: MutableSet<String>,

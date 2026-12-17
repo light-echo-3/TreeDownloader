@@ -7,7 +7,7 @@ import okhttp3.OkHttpClient
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * @author hardy on 2021/3/10.
+ * @author hardy（2021 年 3 月 10 日）
  */
 @Keep
 object Downloader {
@@ -67,11 +67,11 @@ object Downloader {
     @JvmOverloads
     @JvmStatic
     fun startDownloadGroup(key: String, config: DownloadConfig = DownloadConfig()): DownloadGroup {
-        // Never hold the registry monitor while acquiring a tree lock or notifying observers.
+        // 获取树锁或通知观察者前，必须先释放注册表锁。
         while (true) {
             val group = findOrCreateDownloadGroup(key, config)
             if (group.startIfAlive()) return group
-            // A concurrent destroy unregistered this instance between lookup and start.
+            // 从查找到启动期间，该实例已被其他线程销毁并注销。
         }
     }
 

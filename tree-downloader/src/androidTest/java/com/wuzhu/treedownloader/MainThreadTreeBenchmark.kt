@@ -54,7 +54,7 @@ class MainThreadTreeBenchmark {
                 activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 activity.window.addOnFrameMetricsAvailableListener(listener, Handler(frameThread.looper))
             }
-            // Keep path construction and cleanup out of the timed addTask loop.
+            // 只统计 addTask 循环耗时，排除构造路径和清理的时间。
             val paths = List(8192) { File(activity.cacheDir, "tree-bench/file-$it").path }
             fun measure(width: Int, round: Int, background: Boolean) {
                 val done = CountDownLatch(1)
@@ -116,7 +116,7 @@ class MainThreadTreeBenchmark {
                     assertEquals(width, root!!.children.size)
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
                     val frames = mutableListOf<Render>()
-                    // The last callback marks the end. Its render fences delivery of earlier metrics.
+                    // 最后一次回调标记结束，等该帧渲染完成再收集之前各帧的指标。
                     while (true) {
                         val render = renders.poll((deadline - System.nanoTime()).coerceAtLeast(0), TimeUnit.NANOSECONDS)
                             ?: error("Missing end-of-build frame metrics")

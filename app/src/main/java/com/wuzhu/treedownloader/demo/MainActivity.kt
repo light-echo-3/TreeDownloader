@@ -36,7 +36,7 @@ class MainActivity : AppCompatActivity() {
             val (destination, entries) = root.buildTree {
                 val folder = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir, "games/game/test")
                 val manifest = assets.open("game-test.json").bufferedReader().use { JSONArray(it.readText()) }
-                // A recreated Activity can arrive while its predecessor is still building the same tree.
+                // Activity 重建时，旧实例可能仍在构建同一棵下载树。
                 synchronized(root) {
                     if (root.children.isEmpty()) {
                         root.client = OssNetwork.client

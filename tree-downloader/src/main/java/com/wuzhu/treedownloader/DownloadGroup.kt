@@ -10,8 +10,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Semaphore
 import okhttp3.CacheControl
 import okhttp3.OkHttpClient
@@ -21,7 +20,7 @@ import java.io.File
 
 /** 同一棵树共享执行作用域、并发许可和节点更新锁。 */
 internal class DownloadTree(val config: DownloadConfig) {
-    // Admit starts in order off the caller thread. HTTP requests and file hashing use the shared IO pool.
+    // 在后台按顺序启动任务，HTTP 请求和文件校验共用 IO 线程池。
     @OptIn(ExperimentalCoroutinesApi::class)
     val starts = Dispatchers.IO.limitedParallelism(1)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -29,14 +28,28 @@ internal class DownloadTree(val config: DownloadConfig) {
     val rateLimiter = config.maxBytesPerSecond?.let(::DownloadRateLimiter)
     val destinations = mutableSetOf<File>()
 
-    // StateFlow can resume an observer inline. After a nested publication the original
-    // delta may already be included in an ancestor, so recompute it from live children.
-    private var revision = 0L
+    // 删除子树等嵌套操作随最外层更新一起提交。
+    private var pending: MutableList<() -> Unit>? = null
 
-    fun publish(flow: MutableStateFlow<NodeSnapshot>, next: NodeSnapshot): Boolean {
-        val update = ++revision
-        flow.value = next
-        return revision == update
+    fun afterUpdate(action: () -> Unit) {
+        checkNotNull(pending).add(action)
+    }
+
+    fun <T> update(change: () -> T): T {
+        val actions = mutableListOf<() -> Unit>()
+        try {
+            synchronized(this) {
+                if (pending != null) return change()
+                pending = actions
+                try {
+                    return change()
+                } finally {
+                    pending = null
+                }
+            }
+        } finally {
+            actions.forEach { it() }
+        }
     }
 }
 
@@ -54,7 +67,7 @@ class DownloadGroup internal constructor(
     constructor(key: String, limit: Int, client: OkHttpClient? = null) :
         this(key, DownloadConfig(maxConcurrentRequests = limit), client)
 
-    /** All groups in the tree share the configuration of the root. */
+    /** 整棵树中的下载组共享根组配置。 */
     val config: DownloadConfig get() = tree.config
 
     @Volatile
@@ -63,14 +76,16 @@ class DownloadGroup internal constructor(
     private val groupKeys = mutableSetOf<String>()
     override val children: List<INode> get() = synchronized(tree) { members.toList() }
 
-    private val current = MutableStateFlow(NodeSnapshot(NodeState.Idle, 0, 0))
-    override val snapshot = current.asStateFlow()
+    private val empty = NodeSnapshot(NodeState.Idle, 0, 0)
+    private val current = TreeState(tree, empty)
+    override val snapshot: StateFlow<NodeSnapshot> = current
+    private val totals = GroupTotals()
     private val headers = mutableMapOf<String, String>()
     private var warmup: Job? = null
     private var started = false
-    private var controlling = false
+    private var batch: Batch? = null
     private var destroyed = false
-    private var containsTasks = false
+    private var contribution: NodeSnapshot? = null
 
     /** 在 Dispatchers.IO 上执行整批建树操作并返回其结果。每次添加的节点立即生效。 */
     suspend fun <T> buildTree(block: DownloadGroup.() -> T): T =
@@ -83,30 +98,30 @@ class DownloadGroup internal constructor(
             it.headers.putAll(headers)
             it.started = started
             members.add(it)
-            refresh()
         }
     }
 
     fun addTask(downloadUrl: String, localFileName: String, md5: String? = null): DownloadTask {
         val files = DownloadFiles(localFileName, md5)
-        return synchronized(tree) {
+        return tree.update {
             check(!destroyed) { "下载组已销毁" }
             val task = DownloadTask(downloadUrl, localFileName, md5, tree, this, files)
             task.client = client
             task.addHeaders(headers)
             members.add(task)
-            if (activeControl() ?: started) task.start() else includePendingTask(queued = false)
+            changed(task, null, task.snapshot.value)
+            if (started) task.setStarted(true)
             task
         }
     }
 
     /**
-     * Warm the connection pool for [url] with concurrent HEAD requests. [networkFiles] counts
-     * files on that origin expected to need the network. A new warm-up replaces this group's
-     * previous one. Network failures are best effort and never change the download snapshot.
+     * 并发发送 HEAD 请求，为 [url] 预热连接池。
+     * [networkFiles] 表示该源站上预计需要联网下载的文件数。
+     * 新的预热会替换本组上一次预热。预热失败不影响下载快照。
      */
     @JvmOverloads
-    fun warmUp(url: String, networkFiles: Int, limit: Int = 3): Job = synchronized(tree) {
+    fun warmUp(url: String, networkFiles: Int, limit: Int = 3): Job = tree.update {
         check(!destroyed) { "下载组已销毁" }
         require(networkFiles >= 0) { "需要联网的文件数不能为负数" }
         val count = minOf(networkFiles, config.maxConcurrentRequests, limit.coerceIn(0, 3))
@@ -114,7 +129,7 @@ class DownloadGroup internal constructor(
             headers.forEach { (key, value) -> header(key, value) }
         }.cacheControl(CacheControl.FORCE_NETWORK).build()
         val configuredClient = client
-        warmup?.cancel()
+        cancelWarmup()
         tree.scope.launch {
             repeat(count) {
                 launch {
@@ -122,7 +137,7 @@ class DownloadGroup internal constructor(
                         try {
                             (configuredClient ?: defaultDownloadClient).newCall(request).executeCancellable { }
                         } catch (_: IOException) {
-                            // Downloads retry with their own requests when the caller starts the group.
+                            // 启动下载组时，任务会自行发起下载请求。
                         }
                     }
                 }
@@ -134,141 +149,110 @@ class DownloadGroup internal constructor(
         check(startIfAlive()) { "下载组已销毁" }
     }
 
-    // Only synchronous callbacks can reenter the tree lock during a traversal.
-    // The outermost controlling ancestor covers even branches already visited.
-    internal fun activeControl(): Boolean? =
-        parent?.activeControl() ?: if (controlling) started else null
+    private fun cancelWarmup() {
+        warmup?.let { job -> tree.afterUpdate { job.cancel() } }
+        warmup = null
+    }
 
-    internal fun startIfAlive(): Boolean = synchronized(tree) {
-        if (destroyed) return false
+    private class Batch(val start: Boolean) {
+        val remaining = linkedSetOf<DownloadTask>()
+    }
+
+    private fun activeBatch(): Batch? = batch ?: parent?.activeBatch()
+
+    /** 任务主动执行与父组相同的操作时，从待处理集合移除，避免父组再次调度。 */
+    internal fun claimTask(task: DownloadTask, start: Boolean): Boolean {
+        val active = activeBatch() ?: return true
+        if (active.start != start) return false
+        active.remaining.remove(task)
+        return true
+    }
+
+    internal fun startIfAlive(): Boolean = tree.update {
+        if (destroyed) return@update false
         control(true)
         true
     }
 
-    fun stop(): Unit = synchronized(tree) {
+    fun stop(): Unit = tree.update {
         if (!destroyed) control(false)
     }
 
     private fun control(start: Boolean) {
-        if (parent?.activeControl() != null) return
-        if (controlling) {
-            // Reversing the command on this same group interrupts its original traversal.
-            if (started != start) setStarted(start)
-            return
-        }
-        controlling = true
-        try {
-            setStarted(start)
-        } finally {
-            controlling = false
-        }
+        if (parent?.activeBatch() != null || batch?.start == start) return
+        val operation = Batch(start)
+        prepare(operation)
+        batch = operation
+        tree.afterUpdate { dispatch(operation) }
     }
 
-    private fun setStarted(start: Boolean) {
-        if (destroyed) return
-        started = start
-        warmup?.cancel()
-        for (child in members.toList()) {
-            if (destroyed || started != start) break
-            if (child.parent !== this) continue
+    // 首次通知观察者前一次性收集任务并更新整棵子树。新增任务只按所在组的状态调度。
+    private fun prepare(operation: Batch) {
+        batch = null
+        started = operation.start
+        cancelWarmup()
+        for (child in members) {
             when (child) {
-                is DownloadGroup -> child.setStarted(start)
-                is DownloadTask -> child.setStarted(start)
+                is DownloadGroup -> child.prepare(operation)
+                is DownloadTask -> if (started != child.hasActiveRun) operation.remaining.add(child)
             }
         }
     }
 
-    fun destroy(): Unit = synchronized(tree) {
-        if (destroyed) return
-        if (parent == null) Downloader.unregister(this)
+    private fun dispatch(operation: Batch) {
+        try {
+            while (true) {
+                val processed = tree.update {
+                    if (batch !== operation) return@update false
+                    val task = operation.remaining.firstOrNull() ?: return@update false
+                    operation.remaining.remove(task)
+                    task.setStarted(operation.start)
+                    true
+                }
+                if (!processed) break
+            }
+        } finally {
+            synchronized(tree) { if (batch === operation) batch = null }
+        }
+    }
+
+    fun destroy(): Unit = tree.update {
+        if (destroyed) return@update
         destroyed = true
-        warmup?.cancel()
+        batch = null
+        cancelWarmup()
         started = false
+        val owner = parent
+        parent = null
+        if (owner == null) Downloader.unregister(this) else owner.detach(this, contribution)
         for (child in members.toList()) {
             when (child) {
                 is DownloadTask -> child.destroy()
                 is DownloadGroup -> child.destroy()
             }
         }
-        containsTasks = false
-        tree.publish(current, NodeSnapshot(NodeState.Paused, 0, 0))
-        val owner = parent
-        parent = null
-        if (owner == null) tree.scope.cancel() else owner.detach(this)
+        current.set(NodeSnapshot(NodeState.Paused, 0, 0))
+        if (owner == null) tree.afterUpdate { tree.scope.cancel() }
     }
 
-    internal fun detach(child: INode) {
+    internal fun detach(child: INode, previous: NodeSnapshot?) {
         if (child is DownloadGroup) groupKeys.remove(child.key)
         members.remove(child)
-        refresh()
+        changed(child, previous, null)
     }
 
-    internal fun onTaskSnapshotChanged(previous: NodeSnapshot, next: NodeSnapshot) {
+    internal fun changed(child: INode, before: NodeSnapshot?, after: NodeSnapshot?) {
+        if (before == after) return
+        val previous = contribution
+        val next = totals.replace(child, before, after)
         if (previous == next) return
-        if (previous.state == next.state && previous.totalBytes == next.totalBytes) {
-            addDownloadedBytes(next.downloadedBytes - previous.downloadedBytes)
-        } else if (previous.state == NodeState.Idle && next.state == NodeState.Queued) {
-            includePendingTask(queued = true)
-        } else {
-            refresh()
+        contribution = next
+        if (!destroyed) {
+            current.set(next ?: empty)
+            parent?.changed(this, previous, next)
         }
-    }
-
-    /** A new idle/queued file contributes zero bytes and an unknown total at each ancestor. */
-    private fun includePendingTask(queued: Boolean) {
-        val before = current.value
-        val state = when {
-            before.state == NodeState.Running -> NodeState.Running
-            queued -> NodeState.Queued
-            before.state == NodeState.Completed -> NodeState.Idle
-            else -> before.state
-        }
-        if (containsTasks && before.totalBytes == null && before.state == state) return
-        containsTasks = true
-        if (tree.publish(current, before.copy(state = state, totalBytes = null))) {
-            parent?.includePendingTask(queued)
-        } else parent?.refresh()
-    }
-
-    private fun addDownloadedBytes(delta: Long) {
-        if (destroyed) return
-        val before = current.value
-        if (tree.publish(current, before.copy(downloadedBytes = before.downloadedBytes + delta))) {
-            parent?.addDownloadedBytes(delta)
-        } else parent?.refresh()
-    }
-
-    /** 调用方持有树锁。空分组没有文件，不参与祖先的状态判定。 */
-    internal fun refresh() {
-        if (destroyed) return
-        var state: NodeState? = null
-        var downloaded = 0L
-        var total: Long? = 0L
-        for (child in members) {
-            if (child is DownloadGroup && !child.containsTasks) continue
-            val value = child.snapshot.value
-            if (state == null || value.state.priority > state.priority) state = value.state
-            downloaded += value.downloadedBytes
-            total = if (total != null && value.totalBytes != null) total + value.totalBytes else null
-        }
-        val hasTasks = state != null
-        val next = NodeSnapshot(state ?: NodeState.Idle, downloaded, total)
-        if (hasTasks == containsTasks && next == current.value) return
-        containsTasks = hasTasks
-        tree.publish(current, next)
-        parent?.refresh()
     }
 
     fun addHeader(key: String, value: String) = synchronized(tree) { headers[key] = value }
     fun addHeaders(headers: Map<String, String>) = synchronized(tree) { this.headers.putAll(headers) }
 }
-
-private val NodeState.priority: Int
-    get() = when (this) {
-        NodeState.Running -> 5
-        NodeState.Queued -> 4
-        is NodeState.Failed -> 3
-        NodeState.Paused -> 2
-        NodeState.Idle -> 1
-        NodeState.Completed -> 0
-    }

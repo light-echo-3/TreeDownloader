@@ -9,10 +9,10 @@ import java.io.IOException
 
 internal class ChecksumMismatch(message: String) : IOException(message)
 
-/** A checksum of the complete representation. Partial-body Content-MD5 never enters the plan. */
+/** 完整文件的校验值。分块响应中的 Content-MD5 不写入下载计划。 */
 internal sealed class FileChecksum {
     data class Md5(val base64: String) : FileChecksum()
-    // An invalid/conflicting CRC remains unusable unless superseded by a whole-file MD5.
+    // CRC 无效或相互冲突时，只有完整文件的 MD5 可以替代它。
     data class Crc64(val value: ULong?) : FileChecksum()
 
     companion object {

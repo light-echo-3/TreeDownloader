@@ -35,7 +35,7 @@ class ReentrantDownloadTest {
         server.shutdown()
     }
 
-    // Unconfined runs the collector inline while start() still holds the tree lock.
+    // 使用 Unconfined 时，收集器会在 start() 返回前同步执行。
     @Test fun removingQueuedTaskDuringStartStillStartsRemainingSibling() = runBlocking {
         val first = task("first")
         val removed = task("removed")
@@ -110,7 +110,7 @@ class ReentrantDownloadTest {
         assertEquals(child.snapshot.value, root.snapshot.value)
     }
 
-    @Test fun registryIsAvailableWhileStoppingUnderTreeLock() = runBlocking {
+    @Test fun registryIsAvailableWhileStopping() = runBlocking {
         val group = Downloader.createDownloadGroup("stop-lock-test")
         try {
             val child = task("blocked", group)
@@ -119,7 +119,7 @@ class ReentrantDownloadTest {
             var available = false
             launch(Dispatchers.Unconfined) {
                 child.snapshot.first { it.state == NodeState.Paused }
-                // Bound the wait so a regression cannot deadlock the test worker.
+                // 限制等待时间，防止问题复现时测试线程死锁。
                 val lookup = FutureTask { Downloader.findOrCreateDownloadGroup(group.key) }
                 thread(isDaemon = true) { lookup.run() }
                 available = runCatching { lookup.get(2, TimeUnit.SECONDS) }.getOrNull() === group
@@ -310,5 +310,68 @@ class ReentrantDownloadTest {
         first.stop()
         assertEquals(NodeState.Paused, branch.getState())
         assertEquals(NodeState.Running, sibling.getState())
+    }
+
+    @Test fun observersCanControlAnotherTreeWithoutLockInversion() = runBlocking {
+        val trees = List(2) { DownloadTree(DownloadConfig()) }
+        val roots = trees.map { DownloadGroup("root", it, null, null) }
+        val barrier = java.util.concurrent.CyclicBarrier(2)
+        val workers = roots.mapIndexed { index, group ->
+            val child = task("item$index", group)
+            launch(Dispatchers.Unconfined) {
+                child.snapshot.first { it.state == NodeState.Queued }
+                barrier.await(3, TimeUnit.SECONDS)
+                // 如果问题复现，在获取第二把锁之前就让测试失败。
+                check(!Thread.holdsLock(trees[index]))
+                roots[1 - index].stop()
+            }
+            FutureTask { group.start() }
+        }
+        try {
+            workers.forEach { thread(isDaemon = true) { it.run() } }
+            workers.forEach { it.get(5, TimeUnit.SECONDS) }
+            roots.forEach { assertEquals(NodeState.Paused, it.getState()) }
+        } finally {
+            roots.forEach { it.destroy() }
+        }
+    }
+
+    @Test fun completionObserverSeesCommittedAncestorsAndCanReplaceTask() = runBlocking {
+        val branch = root.addGroup("branch")
+        val child = task("asset", branch)
+        server.enqueue(MockResponse().setBody("data"))
+        server.enqueue(MockResponse().setBody("next"))
+        lateinit var replacement: DownloadTask
+        launch(Dispatchers.Unconfined) {
+            val done = child.snapshot.first { it.state == NodeState.Completed }
+            assertEquals(done, branch.snapshot.value)
+            assertEquals(done, root.snapshot.value)
+            child.destroy()
+            replacement = task("asset", branch)
+            replacement.start()
+        }
+        child.download()
+        withTimeout(5000) { replacement.snapshot.first { it.state == NodeState.Completed } }
+        assertEquals("next", File(child.localFileName).readText())
+    }
+
+    @Test fun segmentAndSnapshotObserversAlwaysRunOutsideTreeLock() = runBlocking {
+        val tree = DownloadTree(DownloadConfig())
+        val group = DownloadGroup("out-of-lock", tree, null, null)
+        val child = task("asset", group)
+        server.enqueue(MockResponse().setBody("ok"))
+        val observers = listOf(child.snapshot, child.segmentProgress, group.snapshot).map { flow ->
+            launch(Dispatchers.Unconfined) {
+                flow.collect { assertFalse(Thread.holdsLock(tree)) }
+            }
+        }
+        try {
+            child.download()
+            assertEquals(NodeState.Completed, child.getState())
+            assertEquals(group.snapshot.value, group.snapshot.replayCache.single())
+        } finally {
+            group.destroy()
+            observers.forEach { it.cancelAndJoin() }
+        }
     }
 }

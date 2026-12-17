@@ -58,7 +58,7 @@ class DownloadConfigTest {
                     val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
                     assertEquals(NodeState.Completed, root.getState())
                     assertTrue("64 KiB at 64 KiB/s took $elapsed ms", elapsed >= 980)
-                    assertEquals(6, server.requestCount) // Full response, range probe, four data ranges.
+                    assertEquals(6, server.requestCount) // 一次完整响应、一次分块探测和四次分块下载。
                     assertArrayEquals(content, full.readBytes())
                     assertArrayEquals(content, ranged.readBytes())
                 } finally { root.destroy() }

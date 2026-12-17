@@ -17,7 +17,7 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.io.EOFException
 
-// Only accept strong validators that OkHttp can send back as request headers.
+// 只接受 OkHttp 能通过请求头回传的强 ETag。
 internal val STRONG_ETAG = Regex(""""[!#-~]*"""")
 
 internal data class RemoteFile(val url: String, val etag: String?, val size: Long?, val checksum: FileChecksum?) {
@@ -26,8 +26,8 @@ internal data class RemoteFile(val url: String, val etag: String?, val size: Lon
         if (etag != null && saved.etag != null && etag != saved.etag) return null
         if (checksum == saved.checksum) return checksum
         if (etag == null || etag != saved.etag) return null
-        // With the same strong validator, use the whole-file MD5 when the two responses
-        // supply different algorithms. Conflicting values for one algorithm require a fresh transfer.
+        // 强 ETag 相同时，若两次响应提供了不同的校验算法，优先使用完整文件的 MD5。
+        // 若同一算法的校验值不一致，则必须重新下载。
         return when {
             checksum == null -> saved.checksum
             checksum is FileChecksum.Md5 && saved.checksum is FileChecksum.Crc64 -> checksum
@@ -37,7 +37,7 @@ internal data class RemoteFile(val url: String, val etag: String?, val size: Lon
     }
 }
 
-/** One transfer attempt. All HTTP calls, including discovery and fallback, acquire a root permit. */
+/** 单次传输。所有 HTTP 请求都须获取根组许可，包括探测请求和回退请求。 */
 internal class RangeTransfer(
     private val client: OkHttpClient,
     url: String,
@@ -63,7 +63,7 @@ internal class RangeTransfer(
         object Fallback : Probe
     }
 
-    /** null means that both the current representation and the published local file were verified. */
+    /** 返回 null 表示已验证远端当前版本和本地已发布文件。 */
     suspend fun download(target: File? = null): RemoteFile? {
         var probe = inspect(target)
         if (probe is Probe.Cached) {
@@ -79,7 +79,7 @@ internal class RangeTransfer(
             try {
                 return downloadRanges(probe)
             } catch (_: UnsafeRange) {
-                // All sibling writers have stopped before the full response can reuse the file.
+                // 所有分块写入都已停止，可以将完整响应写入同一文件。
             }
         }
         return request(base) { job, response ->
@@ -88,7 +88,7 @@ internal class RangeTransfer(
         }
     }
 
-    // OkHttp follows redirects within one Call. Scope validators to each actual network URL.
+    // OkHttp 在同一个 Call 内处理重定向，校验标识只对实际请求的 URL 有效。
     private fun conditionalClient(url: String, name: String, etag: String): OkHttpClient =
         client.newBuilder().addNetworkInterceptor { chain ->
             val request = chain.request()
@@ -111,6 +111,7 @@ internal class RangeTransfer(
             conditionalClient(saved.url, "If-None-Match", saved.etag)
         } else client
         probeClient.newCall(req).executeCancellable { response ->
+            val length = validatedLength(response)
             when (response.code()) {
                 200 -> {
                     val meta = metadata(response, response.body()?.contentLength()?.takeIf { it >= 0 }, true)
@@ -118,7 +119,7 @@ internal class RangeTransfer(
                     meta.confirmedChecksum(saved)?.let(Probe::Cached) ?: Probe.Full(writeFull(job, response))
                 }
                 304 -> {
-                    val meta = metadata(response, null, false)
+                    val meta = metadata(response, length, false)
                     if (meta.etag != null && meta.etag == saved?.etag) {
                         meta.confirmedChecksum(saved)?.let(Probe::Cached) ?: Probe.Fallback
                     } else Probe.Fallback
@@ -295,7 +296,24 @@ internal class RangeTransfer(
     private suspend fun <T> request(
         req: Request, httpClient: OkHttpClient = client, consume: suspend (Job, Response) -> T,
     ): T =
-        withRequestPermit { job -> httpClient.newCall(req).executeCancellable { consume(job, it) } }
+        withRequestPermit { job ->
+            httpClient.newCall(req).executeCancellable {
+                validatedLength(it)
+                consume(job, it)
+            }
+        }
+
+    // OkHttp 可能只取最后一个 Content-Length 作为响应体长度。写入临时文件前，
+    // 先拒绝消息边界不明确的响应。304 响应中的长度指缓存实体的长度。
+    private fun validatedLength(response: Response): Long? {
+        val fields = response.headers("Content-Length")
+        if (fields.isEmpty()) return null
+        val value = fields.distinct().singleOrNull()
+        if (value == null || value.any { it !in '0'..'9' } || response.header("Transfer-Encoding") != null) {
+            throw IOException("响应长度无效或冲突")
+        }
+        return value.toLongOrNull() ?: throw IOException("无效的 Content-Length")
+    }
 
     private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = tree.permits.withPermit {
         withContext(Dispatchers.IO) {

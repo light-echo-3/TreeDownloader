@@ -1,4 +1,4 @@
-"""Refresh the demo's OSS object list using local OSS credentials (requires oss2)."""
+"""使用本地 OSS 凭据刷新示例应用的对象清单，需要安装 oss2。"""
 
 import hashlib
 import json
@@ -13,7 +13,7 @@ MANIFEST = Path(__file__).resolve().parents[1] / "src/main/assets/game-test.json
 
 
 def manifest_entry(bucket, obj):
-    # Pin the listing's representation, including multipart uploads whose ETag is not an MD5.
+    # 用 ETag 锁定清单中的对象版本，分片上传的对象也适用，其 ETag 可能与 MD5 不同。
     body = bucket.get_object(obj.key, headers={"If-Match": f'"{obj.etag}"'})
     digest = hashlib.md5()
     size = 0

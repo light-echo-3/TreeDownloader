@@ -318,13 +318,13 @@ class SegmentDownloadTest {
             task.download()
             assertEquals(NodeState.Completed, task.getState())
             assertEquals("123456789", target.readText())
-            assertEquals(2, server.requestCount) // Only the two version probes.
+            assertEquals(2, server.requestCount) // 只发出两次版本探测请求。
         }
     }
 
     @Test fun completeResponseUsesContentMd5EvenWithInvalidCrc64() = runBlocking {
         val target = File(directory.root, "full-md5")
-        val validMd5 = "JfnnlDI7RTiF9RgfG2JNCw==" // MD5 of "123456789", Base64.
+        val validMd5 = "JfnnlDI7RTiF9RgfG2JNCw==" // 字符串“123456789”的 MD5 经 Base64 编码后的结果。
         for (correct in listOf(false, true)) {
             target.writeText("previous")
             server.enqueue(MockResponse().setBody("123456789")
@@ -357,7 +357,7 @@ class SegmentDownloadTest {
 
     @Test fun sequentialCrc64ChecksUnsignedValueBeforePublishing() = runBlocking {
         val target = File(directory.root, "sequential-crc")
-        val expected = "11051210869376104954" // CRC-64/XZ check vector for "123456789".
+        val expected = "11051210869376104954" // 字符串“123456789”的 CRC-64/XZ 标准校验值。
         for (header in listOf("1", "invalid", "18446744073709551616", expected)) {
             target.writeText("original")
             server.enqueue(MockResponse().setBody("123456789").setHeader(OssCrc64.HEADER, header))

@@ -20,7 +20,7 @@ internal class DownloadSegment(val start: Long, val endExclusive: Long, var next
 
 internal data class Representation(val url: String, val etag: String, val size: Long)
 
-/** Only durable offsets are serialized. The data file may also contain uncommitted writes or holes. */
+/** 只保存已落盘的偏移量。数据文件中可能还有未提交的写入或空洞。 */
 internal class DownloadSegments private constructor(
     private val checkpoint: File,
     val version: Representation,
@@ -47,8 +47,8 @@ internal class DownloadSegments private constructor(
         SegmentSnapshot(it.start, it.endExclusive, it.nextOffset)
     }))
 
-    // Android fsync flushes the file. All writers use unbuffered writes to the same temp file;
-    // this monitor captures only offsets registered after their write returned.
+    // 所有分块都无缓冲地写入同一临时文件，Android 的 fsync 会同步整个文件。
+    // 在此锁内只记录写入调用返回后登记的偏移量。
     private var pendingBytes = 0L
     private var lastSync = System.nanoTime()
 
@@ -89,7 +89,7 @@ internal class DownloadSegments private constructor(
         try {
             write()
         } catch (error: IOException) {
-            // A sibling may already be waiting on this monitor when cancellation starts.
+            // 开始取消时，其他分块的写入协程可能已经在等待这把锁。
             checkpointFailure = error
             throw error
         }
@@ -112,7 +112,7 @@ internal class DownloadSegments private constructor(
         }
     }
 
-    // Rebuild the rolling CRC from durable bytes only. A damaged range restarts independently.
+    // 只用已落盘的数据重建滚动 CRC，损坏的分块单独重新下载。
     private fun verifyRanges(temp: File, job: Job?) {
         val buffer = ByteArray(64 * 1024)
         temp.inputStream().use { input ->
@@ -139,7 +139,7 @@ internal class DownloadSegments private constructor(
 
     companion object {
         private const val MAGIC = 0x52585333
-        // Each entry costs 28 bytes on disk. Bound the plan for extremely small requested ranges.
+        // 每条记录占 28 字节。限制分块数量，避免分块过小时下载计划过大。
         private const val MAX_PLAN_ENTRIES = 65536
 
         fun checkpoint(temp: File) = File(temp.path + ".ranges")
@@ -156,8 +156,8 @@ internal class DownloadSegments private constructor(
         ): DownloadSegments {
             val file = checkpoint(temp)
             val saved = file.openIfPresent()?.use { stream ->
-                // File.length() also returns zero on a stat error. Confirm an ambiguous zero
-                // through a descriptor before treating any committed ranges as invalid.
+                // 获取文件信息失败时，File.length() 也会返回 0。此时先通过文件描述符
+                // 核实文件长度，再判断已提交的分块是否失效。
                 val length = temp.length().takeIf { it > 0 }
                     ?: temp.openIfPresent()?.use { it.channel.size() }
                     ?: return@use null
@@ -165,7 +165,7 @@ internal class DownloadSegments private constructor(
                 try {
                     read(input, file, length, version)
                 } catch (_: EOFException) {
-                    null // A required field was truncated.
+                    null // 必填字段被截断。
                 } catch (_: InvalidRecord) {
                     null
                 } catch (_: UTFDataFormatException) {
@@ -207,7 +207,7 @@ internal class DownloadSegments private constructor(
                 if (range.start != expected || range.endExclusive <= expected || range.endExclusive > version.size ||
                     range.nextOffset !in expected..range.endExclusive) return null
                 expected = range.endExclusive
-                // Truncation invalidates only ranges whose committed bytes no longer fit.
+                // 文件被截断后，只有已提交数据超出当前文件长度的分块才会失效。
                 if (range.nextOffset > length) DownloadSegment(range.start, range.endExclusive, range.start)
                 else range
             }

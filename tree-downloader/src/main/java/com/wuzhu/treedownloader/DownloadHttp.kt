@@ -16,7 +16,7 @@ internal val defaultDownloadClient by lazy {
     OkHttpClient.Builder().connectTimeout(15, TimeUnit.SECONDS).build()
 }
 
-/** Caller runs on IO and holds the root request permit until the response is closed. */
+/** 调用方在 IO 线程执行，并持有根组的请求许可，直到响应关闭。 */
 internal suspend fun <T> Call.executeCancellable(consume: suspend (Response) -> T): T = coroutineScope {
     suspendCancellableCoroutine { continuation ->
         continuation.invokeOnCancellation { cancel() }

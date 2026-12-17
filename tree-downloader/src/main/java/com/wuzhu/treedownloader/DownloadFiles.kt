@@ -4,7 +4,7 @@ import com.wuzhu.treedownloader.utils.FilePathUtils
 import java.io.File
 import java.io.IOException
 
-/** A transfer and external cleanup take the same process-wide reservation, including sidecars. */
+/** 下载和外部清理共用进程级文件占用机制，覆盖目标文件及其附属文件。 */
 internal class DownloadFiles(path: String, md5: String?) {
     val target = File(path).canonicalFile
     val temp = File(FilePathUtils.getTempFileName(target.path, md5))
@@ -16,7 +16,7 @@ internal class DownloadFiles(path: String, md5: String?) {
         }
     }
 
-    // The destination is the shared key even when two callers supply different MD5 values.
+    // 即使调用方传入不同的 MD5，也按同一目标路径判断文件是否被占用。
     fun reserve(): Boolean = synchronized(inUse) { inUse.add(target) }
 
     fun checkWorkPaths() {
