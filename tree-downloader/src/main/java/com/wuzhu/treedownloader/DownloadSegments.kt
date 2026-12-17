@@ -6,7 +6,6 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.IOException
 import java.io.RandomAccessFile
-import java.io.UTFDataFormatException
 import java.util.Collections
 import java.util.zip.CRC32
 import kotlinx.coroutines.Job
@@ -155,22 +154,13 @@ internal class DownloadSegments private constructor(
             job: Job? = null,
         ): DownloadSegments {
             val file = checkpoint(temp)
-            val saved = file.openIfPresent()?.use { stream ->
+            val saved = readRecord(file) { input ->
                 // 获取文件信息失败时，File.length() 也会返回 0。此时先通过文件描述符
                 // 核实文件长度，再判断已提交的分块是否失效。
                 val length = temp.length().takeIf { it > 0 }
                     ?: temp.openIfPresent()?.use { it.channel.size() }
-                    ?: return@use null
-                val input = DataInputStream(stream.buffered())
-                try {
-                    read(input, file, length, version)
-                } catch (_: EOFException) {
-                    null // 必填字段被截断。
-                } catch (_: InvalidRecord) {
-                    null
-                } catch (_: UTFDataFormatException) {
-                    null
-                }
+                    ?: return@readRecord null
+                read(input, file, length, version)
             }
             if (saved != null) {
                 saved.verifyRanges(temp, job)
@@ -212,9 +202,7 @@ internal class DownloadSegments private constructor(
                 else range
             }
             if (expected != version.size) return null
-            val plan = DownloadSegments(file, version, ranges)
-            plan.checksum = input.readChecksum()
-            return plan.takeIf { input.read() == -1 }
+            return DownloadSegments(file, version, ranges).also { it.checksum = input.readChecksum() }
         }
     }
 }

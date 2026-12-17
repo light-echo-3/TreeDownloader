@@ -16,10 +16,13 @@ internal class TreeState<T : Any>(private val tree: DownloadTree, initial: T) : 
     override val value: T get() = synchronized(tree) { committed }
     override val replayCache: List<T> get() = listOf(value)
 
-    fun set(next: T) {
-        if (committed == next) return
+    /** 持有树锁时更新，返回被替换的旧值。值未变化时返回 null。 */
+    fun set(next: T): T? {
+        val previous = committed
+        if (previous == next) return null
         committed = next
         tree.afterUpdate { changes.value = Any() }
+        return previous
     }
 
     @OptIn(InternalCoroutinesApi::class)

@@ -24,7 +24,7 @@ class ConnectionWarmupTest {
                 listOf(0, 4, 3, 0), listOf(1, 4, 3, 1), listOf(18, 2, 3, 2),
                 listOf(18, 4, 9, 3), listOf(18, 4, 1, 1), listOf(18, 4, 0, 0)
             )) {
-                val root = DownloadGroup("root", concurrency)
+                val root = DownloadGroup("root", DownloadConfig(maxConcurrentRequests = concurrency))
                 try {
                     val group = root.addGroup("branch")
                     group.addHeader("X-Group", "branch")
@@ -46,7 +46,7 @@ class ConnectionWarmupTest {
     @Test fun warmupAndDownloadReuseTheSameConnectionWithDefaultAndCustomClient() = runBlocking {
         for (client in listOf(null, OkHttpClient())) {
             MockWebServer().use { server ->
-                val root = DownloadGroup("pool", limit = 1, client = client)
+                val root = DownloadGroup("pool", DownloadConfig(maxConcurrentRequests = 1), client)
                 try {
                     val url = server.url("/asset").toString()
                     val task = root.addTask(url, folder.newFile().path)
@@ -66,7 +66,7 @@ class ConnectionWarmupTest {
 
     @Test fun startingGroupCancelsStalledWarmupAndReleasesPermitForDownload() = runBlocking {
         MockWebServer().use { server ->
-            val root = DownloadGroup("start", 1)
+            val root = DownloadGroup("start", DownloadConfig(maxConcurrentRequests = 1))
             try {
                 val url = server.url("/asset").toString()
                 val task = root.addTask(url, folder.newFile().path)

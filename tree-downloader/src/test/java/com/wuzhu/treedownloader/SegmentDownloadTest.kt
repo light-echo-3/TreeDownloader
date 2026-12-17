@@ -12,6 +12,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import okhttp3.mockwebserver.SocketPolicy
 import okio.Buffer
+import okio.ByteString
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -294,7 +295,7 @@ class SegmentDownloadTest {
             val target = File(directory.root, "retry-md5").apply { writeText("previous") }
             val temp = DownloadFiles(target.path).temp.also { it.parentFile!!.mkdirs() }
             val plan = DownloadSegments.open(temp, Representation(url, tag, 9))
-            plan.remember(FileChecksum.Md5("JfnnlDI7RTiF9RgfG2JNCw=="))
+            plan.remember(FileChecksum.Md5(ByteString.encodeUtf8("123456789").md5()))
             temp.writeText("123456789")
             plan.saveTestOffset(temp, plan.segments.single(), 9)
             val task = DownloadTask(url, target.path)
@@ -341,13 +342,40 @@ class SegmentDownloadTest {
         }
     }
 
+    @Test fun callerAndResponseMd5MustBothMatchBeforePublishing() = runBlocking {
+        val target = File(directory.root, "dual-md5").apply { writeText("previous") }
+        val hex = "25F9E794323B453885F5181F1B624D0B"
+        val base64 = "JfnnlDI7RTiF9RgfG2JNCw=="
+        suspend fun download(expected: String, header: String): NodeState {
+            server.enqueue(MockResponse().setBody("123456789").setHeader("Content-MD5", header))
+            val task = DownloadTask(server.url("/dual-md5").toString(), target.path, expected)
+            task.download()
+            return task.getState()
+        }
+        // 非法响应头在写入前就应被拒绝，不能按文件内容不匹配处理而删除断点。
+        val malformed = download(hex, "not!base64") as NodeState.Failed
+        assertTrue(malformed.cause is IOException && malformed.cause !is ChecksumMismatch)
+        assertEquals("previous", target.readText())
+        for ((expected, header) in listOf(
+            hex to "AAAAAAAAAAAAAAAAAAAAAA==",
+            "0".repeat(32) to base64,
+        )) {
+            val failed = download(expected, header) as NodeState.Failed
+            assertTrue(failed.cause is ChecksumMismatch)
+            assertEquals("previous", target.readText())
+        }
+        // 十六进制不区分大小写，Base64 省略填充后仍表示相同的摘要。
+        assertEquals(NodeState.Completed, download(hex, base64.trimEnd('=')))
+        assertEquals("123456789", target.readText())
+    }
+
     @Test fun rangedDownloadWithExpectedMd5IgnoresProbeAndPartCrc64() = runBlocking {
         dispatch { req ->
             val range = bounds(req)
             part(range).setHeader(OssCrc64.HEADER, if (range == 0..0) "invalid" else "0")
         }
         val target = File(directory.root, "range-md5")
-        val md5 = okio.ByteString.of(*bytes).md5().hex()
+        val md5 = ByteString.of(*bytes).md5().hex()
         val task = DownloadTask(server.url("/range").toString(), target.path, md5, config)
         withTimeout(8000) { task.download() }
         assertEquals(NodeState.Completed, task.getState())

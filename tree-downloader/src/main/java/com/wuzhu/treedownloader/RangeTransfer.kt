@@ -69,7 +69,7 @@ internal class RangeTransfer(
         if (probe is Probe.Cached) {
             val checksum = probe.checksum
             val matches = withContext(Dispatchers.IO) {
-                FileChecksum.matches(checkNotNull(target), null, checksum, coroutineContext.job)
+                FileChecksum.matches(checkNotNull(target), checksum, coroutineContext.job)
             }
             if (matches) return null
             probe = inspect(null)

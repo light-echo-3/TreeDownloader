@@ -24,7 +24,7 @@ import kotlin.time.Duration.Companion.milliseconds
 class CoroutineDownloadTest {
     @get:Rule val folder = TemporaryFolder()
     private val server = MockWebServer()
-    private val group = DownloadGroup("root", 1)
+    private val group = DownloadGroup("root", DownloadConfig(maxConcurrentRequests = 1))
 
     @After fun close() {
         group.destroy()
@@ -185,6 +185,7 @@ class CoroutineDownloadTest {
 
     @Test fun directRootDestructionUnregistersOnlyThatInstance() {
         val key = "replace-root"
+        assertNull(Downloader.findDownloadGroup(key))
         val first = Downloader.createDownloadGroup(key)
         try {
             first.addGroup(key).destroy()
@@ -200,6 +201,7 @@ class CoroutineDownloadTest {
         } finally {
             Downloader.destroyGroup(key)
         }
+        assertNull(Downloader.findDownloadGroup(key))
     }
 
     @Test fun pauseAndImmediatelyResumeWithAQueuedTask() = runBlocking {
@@ -451,7 +453,7 @@ class CoroutineDownloadTest {
                 MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE)
             }
             val key = "parallel"
-            val parallel = Downloader.createDownloadGroup(key, limit = 2)
+            val parallel = Downloader.createDownloadGroup(key, DownloadConfig(maxConcurrentRequests = 2))
             try {
                 val tasks = (1..3).map { parallel.addTask(url("file$it"), file("file$it").path) }
                 parallel.start()

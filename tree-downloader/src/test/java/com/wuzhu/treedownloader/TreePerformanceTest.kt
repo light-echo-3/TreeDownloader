@@ -14,6 +14,23 @@ import java.util.concurrent.TimeUnit
 class TreePerformanceTest {
     @get:Rule val folder = TemporaryFolder()
 
+    @Test fun onlyChangedSnapshotsReturnThePreviousContribution() {
+        val tree = DownloadTree(DownloadConfig())
+        val initial = NodeSnapshot(NodeState.Idle, 0, null)
+        val running = NodeSnapshot(NodeState.Running, 1, 2)
+        val state = TreeState(tree, initial)
+        try {
+            tree.update {
+                assertSame(initial, state.set(running))
+                assertNull(state.set(running.copy()))
+                assertSame(running, state.set(NodeSnapshot(NodeState.Completed, 2, 2)))
+            }
+            assertEquals(NodeState.Completed, state.value.state)
+        } finally {
+            tree.scope.cancel()
+        }
+    }
+
     @Test fun buildTreeRunsOffCallerThreadAndReturnsTheAddedNode() = runBlocking {
         val caller = Thread.currentThread()
         val root = DownloadGroup("root")
@@ -172,6 +189,7 @@ class TreePerformanceTest {
             update(NodeState.Running, 0, null, 0)
             update(NodeState.Running, 5, null, 0)
             update(NodeState.Running, 6, 10, 0)
+            update(NodeState.Running, 6, 10, 0) // 重复上报不能重复累计进度。
             update(NodeState.Running, 2, 10, 0)
             update(NodeState.Completed, 10, 10, 0)
             assertThrows(IllegalArgumentException::class.java) { root.addGroup("branch") }

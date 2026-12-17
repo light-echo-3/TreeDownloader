@@ -201,8 +201,9 @@ class DownloadTask internal constructor(
         }
 
         private suspend fun transfer() {
-            val cached = !md5.isNullOrBlank() && withContext(Dispatchers.IO) {
-                destination.isFile && FileChecksum.matches(destination, md5, null, job)
+            val expected = FileChecksum.Md5.fromHex(md5)
+            val cached = expected != null && withContext(Dispatchers.IO) {
+                destination.isFile && FileChecksum.matches(destination, expected, job)
             }
             if (cached) return completeFromCache()
 
@@ -211,8 +212,8 @@ class DownloadTask internal constructor(
                 onRunning = ::onRunning, progress = ::onProgress,
             )
             try {
-                val remote = transfer.download(destination.takeIf { md5.isNullOrBlank() }) ?: return completeFromCache()
-                withContext(Dispatchers.IO) { publishFile(remote) }
+                val remote = transfer.download(destination.takeIf { expected == null }) ?: return completeFromCache()
+                withContext(Dispatchers.IO) { publishFile(remote, expected) }
             } catch (error: ChecksumMismatch) {
                 files.deletePartial()
                 tree.update {
@@ -233,8 +234,8 @@ class DownloadTask internal constructor(
             }
         }
 
-        private fun publishFile(remote: RemoteFile) {
-            val checksum = FileChecksum.verify(temp, md5, remote.checksum, job)
+        private fun publishFile(remote: RemoteFile, expected: FileChecksum.Md5?) {
+            val checksum = FileChecksum.verify(temp, expected, remote.checksum, job)
             val record = PublishedFile(remote.url, remote.etag, checkNotNull(remote.size), checksum)
             synchronized(tree) {
                 ensureCurrent()
@@ -250,8 +251,7 @@ class DownloadTask internal constructor(
     }
 
     internal fun publish(value: NodeSnapshot) {
-        val previous = current.value
-        current.set(value)
+        val previous = current.set(value) ?: return
         parent?.changed(this, previous, value)
     }
 

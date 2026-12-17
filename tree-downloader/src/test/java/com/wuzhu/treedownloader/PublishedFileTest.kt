@@ -37,6 +37,65 @@ class PublishedFileTest {
         .setHeader("Content-Range", "bytes $start-$end/9")
         .setBody(payload.substring(start, end + 1))
 
+    // 模拟旧记录或损坏的记录。最后一个字段是带两字节长度的 Base64 摘要。
+    private fun replaceStoredMd5(value: String) {
+        RandomAccessFile(DownloadSegments.checkpoint(temp), "rw").use { file ->
+            file.seek(file.length() - digest.base64().length - 2)
+            file.writeUTF(value)
+            file.setLength(file.filePointer)
+        }
+    }
+
+    @Test fun unpaddedMd5ReusesPublishedFileWithoutEtag() = runBlocking {
+        repeat(2) {
+            server.enqueue(MockResponse().setBody(payload).setHeader("Content-MD5", digest.base64().trimEnd('=')))
+        }
+        assertEquals(NodeState.Completed, download().getState())
+        val second = download()
+        assertEquals(NodeState.Completed, second.getState())
+        assertEquals(SegmentProgress.Cached, second.segmentProgress.value)
+        assertEquals(payload, target.readText())
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun unpaddedMd5InCheckpointMatchesWholeRangeOnRetry() = runBlocking {
+        temp.parentFile!!.mkdirs()
+        val version = Representation(server.url("/asset").toString(), tag, 9)
+        DownloadSegments.open(temp, version, checksum = FileChecksum.Md5(digest))
+        replaceStoredMd5(digest.base64().trimEnd('='))
+        assertEquals(FileChecksum.Md5(digest), DownloadSegments.open(temp, version).checksum)
+        server.enqueue(range(0, 0))
+        server.enqueue(range(0, 8).setHeader("Content-MD5", digest.base64()))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals(payload, target.readText())
+        assertEquals(2, server.requestCount)
+        server.takeRequest()
+        assertEquals(tag, server.takeRequest().getHeader("If-Range"))
+    }
+
+    @Test fun equivalentMd5HeadersAreNotConflicting() = runBlocking {
+        server.enqueue(MockResponse().setBody(payload)
+            .addHeader("Content-MD5", digest.base64())
+            .addHeader("Content-MD5", digest.base64().trimEnd('=')))
+        assertEquals(NodeState.Completed, download().getState())
+        assertEquals(payload, target.readText())
+    }
+
+    @Test fun invalidCallerMd5FailsBeforeNetworkOrCheckpointChanges() = runBlocking {
+        target.writeText("original")
+        saveTwoCompletedRanges()
+        val checkpoint = DownloadSegments.checkpoint(temp)
+        val saved = checkpoint.readBytes()
+        for (invalid in listOf("abc", "z".repeat(32))) {
+            val task = withTimeout(5000) { download(md5 = invalid) }
+            assertTrue((task.getState() as NodeState.Failed).cause is IllegalArgumentException)
+            assertEquals("original", target.readText())
+            assertEquals(payload, temp.readText())
+            assertArrayEquals(saved, checkpoint.readBytes())
+        }
+        assertEquals(0, server.requestCount)
+    }
+
     @Test fun publishedRangesReuseWithCurrentHeadersAndPersistOnlyRepresentationMetadata() = runBlocking {
         server.enqueue(range(0, 8))
         assertEquals(NodeState.Completed, download("private-token-one").getState())
@@ -45,7 +104,7 @@ class PublishedFileTest {
         assertEquals(server.url("/asset").toString(), record.url)
         assertEquals(tag, record.etag)
         assertEquals(9L, record.size)
-        assertEquals(FileChecksum.Md5(digest.base64()), record.checksum)
+        assertEquals(FileChecksum.Md5(digest), record.checksum)
         assertFalse(DownloadSegments.checkpoint(temp).readText(Charsets.ISO_8859_1).contains("private-token"))
 
         server.enqueue(MockResponse().setResponseCode(304).removeHeader("Content-Length").setHeader("ETag", tag)
@@ -124,7 +183,7 @@ class PublishedFileTest {
         target.writeText("old bytes")
         temp.parentFile!!.mkdirs()
         val plan = DownloadSegments.open(temp, Representation(server.url("/asset").toString(), tag, 9))
-        plan.remember(FileChecksum.Md5(digest.base64()))
+        plan.remember(FileChecksum.Md5(digest))
         temp.writeText("bad bytes")
         plan.saveTestOffset(temp, plan.segments.single(), 9)
         assertNull(PublishedFile.read(temp))
@@ -261,7 +320,7 @@ class PublishedFileTest {
         target.writeText(payload)
         temp.parentFile!!.mkdirs()
         val url = server.url("/asset").toString()
-        PublishedFile(url, "\"bad\nvalue\"", 9, FileChecksum.Md5(digest.base64())).save(temp)
+        PublishedFile(url, "\"bad\nvalue\"", 9, FileChecksum.Md5(digest)).save(temp)
         server.enqueue(MockResponse().setBody("new bytes").setHeader("ETag", tag))
         assertEquals(NodeState.Completed, download().getState())
         assertEquals("new bytes", target.readText())
@@ -315,6 +374,8 @@ class PublishedFileTest {
             MockResponse().setHeader("Content-Encoding", "gzip"),
             MockResponse().setHeader("Content-Range", "bytes 0-2/9"),
             MockResponse().addHeader("Content-MD5", "one").addHeader("Content-MD5", "two"),
+            MockResponse().setHeader("Content-MD5", "not!base64"),
+            MockResponse().setHeader("Content-MD5", "YQ=="),
         )) {
             server.enqueue(MockResponse().setResponseCode(416))
             server.enqueue(invalid.setBody("new"))
@@ -323,7 +384,7 @@ class PublishedFileTest {
             assertEquals(payload, temp.readText())
             assertArrayEquals(saved, checkpoint.readBytes())
         }
-        assertEquals(6, server.requestCount)
+        assertEquals(10, server.requestCount)
     }
 
     @Test fun conflictingRangeHeadersRequireFreshFullResponse() = runBlocking {
@@ -367,9 +428,10 @@ class PublishedFileTest {
     @Test fun malformedCheckpointMd5IsRebuiltOnFirstRetry() = runBlocking {
         temp.parentFile!!.mkdirs()
         val version = Representation(server.url("/asset").toString(), tag, 9)
-        val plan = DownloadSegments.open(temp, version, checksum = FileChecksum.Md5("not!base64"))
+        val plan = DownloadSegments.open(temp, version, checksum = FileChecksum.Md5(digest))
         temp.writeText(payload)
         plan.saveTestOffset(temp, plan.segments.single(), 9)
+        replaceStoredMd5("not!base64")
         server.enqueue(range(0, 0))
         server.enqueue(range(0, 8).setHeader("Content-MD5", digest.base64()))
         assertEquals(NodeState.Completed, download().getState())
@@ -381,7 +443,8 @@ class PublishedFileTest {
         target.writeText(payload)
         temp.parentFile!!.mkdirs()
         val url = server.url("/asset").toString()
-        PublishedFile(url, tag, 9, FileChecksum.Md5("YQ==")).save(temp)
+        PublishedFile(url, tag, 9, FileChecksum.Md5(digest)).save(temp)
+        replaceStoredMd5("YQ==")
         server.enqueue(MockResponse().setBody("updated").setHeader("ETag", tag))
         assertEquals(NodeState.Completed, download().getState())
         assertNull(server.takeRequest().getHeader("If-None-Match"))

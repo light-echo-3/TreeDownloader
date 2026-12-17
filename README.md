@@ -24,6 +24,10 @@ Pixel 7（Android 16、Wi-Fi）各 6 轮实测均为 HTTP/1.1。每轮使用新�
 
 ## 下载树
 
+通过 `DownloadConfig(maxConcurrentRequests = 4)` 设置整棵树的并发上限。需要自定义 HTTP 客户端时，在注册根组前设置 `Downloader.client = client`。按同一个 key 查找或启动已有根组时，保留原有配置和客户端。
+
+使用 `Downloader.findDownloadGroup(key)` 查询已注册的根组，未找到时返回 `null`。判断根组是否存在可用 `Downloader.findDownloadGroup(key) != null`。
+
 ```kotlin
 val config = DownloadConfig(segmentSizeBytes = 8L * 1024 * 1024, maxConcurrentRequests = 4)
 val root = Downloader.findOrCreateDownloadGroup("assets", config)
@@ -74,7 +78,9 @@ Pixel 7 在同一 Wi-Fi 下关闭预热和限速，各测两轮，耗时从启�
 
 进度按各区间已确认写入的字节求和。同一文件各区间累计新写入 1 MiB、写入时距上次提交达到 500 ms，或任一区间完成时，共享一次数据同步和断点保存。断点保存各区间已同步的字节数和 CRC32。恢复时重新确认资源版本，并读取各区间的已提交内容校验 CRC32。校验不符的区间从头下载，其他区间继续续传。服务端忽略 Range 时使用完整响应；下载中发现版本或区间不一致时，先取消并等待旧请求退出，确认完整响应可用后再从头顺序下载。分块响应中途断流会保留已提交的区间。
 
-发布目标文件前会检查完整长度，并校验调用方提供的 MD5，以及覆盖整个文件的响应携带的 Content-MD5（包括完整范围的 HTTP 206）。读取文件计算 MD5 失败时保留临时文件和断点，可重试校验。仅当两种整文件 MD5 均未提供且 OSS 响应带有 `x-oss-hash-crc64ecma` 时，才会对组装完成的临时文件计算整文件 CRC64。Logcat 标签 `TreeDownloader` 中的 `md5ComputeMs` 和 `crc64ComputeMs` 分别以毫秒统计 MD5 和 CRC64 运算耗时，排除网络传输和文件读取。需要独立验证分块下载的文件内容时，可通过 `addTask(..., md5 = expectedMd5)` 提供整文件摘要。
+发布目标文件前会检查完整长度，并校验调用方提供的 MD5，以及覆盖整个文件的响应携带的 `Content-MD5`（包括完整范围的 HTTP 206）。通过 `addTask(..., md5 = expectedMd5)` 传入 32 位十六进制摘要，大小写均可。响应头和本地记录中的 Base64 摘要按解码后的字节比较，省略末尾的 `==` 不影响缓存复用或断点续传。
+
+读取文件计算 MD5 失败时保留临时文件和断点，可重试校验。仅当两种整文件 MD5 均未提供且 OSS 响应带有 `x-oss-hash-crc64ecma` 时，才会对组装完成的临时文件计算整文件 CRC64。Logcat 标签 `TreeDownloader` 中的 `md5ComputeMs` 和 `crc64ComputeMs` 分别以毫秒统计 MD5 和 CRC64 运算耗时，排除网络传输和文件读取。
 
 同一进程内，独立任务和各根组共用文件占用检查。并发写入同一目标或其临时文件的任务会进入失败状态，可在写入结束后重试。调用 `Downloader.deleteTempFile(localFile)` 清理临时文件时，只需传入目标文件路径。文件被占用时返回 `false`。直接调用已注册根组的 `destroy()` 会同步注销该实例。
 

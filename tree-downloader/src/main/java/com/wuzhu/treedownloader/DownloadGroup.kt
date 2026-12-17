@@ -64,9 +64,6 @@ class DownloadGroup internal constructor(
     constructor(key: String, config: DownloadConfig = DownloadConfig(), client: OkHttpClient? = null) :
         this(key, DownloadTree(config), null, client)
 
-    constructor(key: String, limit: Int, client: OkHttpClient? = null) :
-        this(key, DownloadConfig(maxConcurrentRequests = limit), client)
-
     /** 整棵树中的下载组共享根组配置。 */
     val config: DownloadConfig get() = tree.config
 

@@ -1,6 +1,5 @@
 package com.wuzhu.treedownloader
 
-import android.util.Log
 import androidx.annotation.Keep
 import com.wuzhu.treedownloader.exceptions.DownloadException
 import okhttp3.OkHttpClient
@@ -11,15 +10,10 @@ import java.util.concurrent.ConcurrentHashMap
  */
 @Keep
 object Downloader {
-    private const val TAG = "----Downloader"
     private val downloadGroups = ConcurrentHashMap<String, DownloadGroup>()
-    var client: OkHttpClient? = null
 
-    @JvmStatic
-    fun init(client: OkHttpClient?) {
-        Log.d(TAG, "init: ")
-        this.client = client
-    }
+    /** 仅在注册新根组时读取，已有下载树继续使用原客户端。 */
+    @Volatile var client: OkHttpClient? = null
 
     /** 创建共享分块参数和 HTTP 并发上限的根组。 */
     @JvmOverloads
@@ -35,29 +29,13 @@ object Downloader {
     }
 
     @JvmStatic
-    fun createDownloadGroup(key: String, limit: Int): DownloadGroup =
-        createDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
-
-    @JvmStatic
-    fun findDownloadGroup(key: String): DownloadGroup? {
-        return downloadGroups[key]
-    }
+    fun findDownloadGroup(key: String): DownloadGroup? = downloadGroups[key]
 
     @JvmOverloads
     @JvmStatic
     @Synchronized
     fun findOrCreateDownloadGroup(key: String, config: DownloadConfig = DownloadConfig()): DownloadGroup {
         return downloadGroups[key] ?: createDownloadGroup(key, config)
-    }
-
-    @JvmStatic
-    fun findOrCreateDownloadGroup(key: String, limit: Int): DownloadGroup =
-        findOrCreateDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
-
-    @Suppress("unused")
-    @JvmStatic
-    fun isExistDownloadGroup(key: String): Boolean {
-        return downloadGroups.containsKey(key)
     }
 
     @Suppress("unused")
@@ -76,14 +54,9 @@ object Downloader {
     }
 
     @JvmStatic
-    fun startDownloadGroup(key: String, limit: Int): DownloadGroup =
-        startDownloadGroup(key, DownloadConfig(maxConcurrentRequests = limit))
-
-    @JvmStatic
     fun stopDownloadGroup(key: String) {
         findDownloadGroup(key)?.stop()
     }
-
 
     @JvmStatic
     fun destroyAllGroup() {

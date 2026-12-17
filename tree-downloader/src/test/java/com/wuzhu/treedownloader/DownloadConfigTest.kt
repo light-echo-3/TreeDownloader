@@ -3,6 +3,7 @@ package com.wuzhu.treedownloader
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -22,6 +23,31 @@ import kotlin.time.Duration.Companion.seconds
 
 class DownloadConfigTest {
     @get:Rule val directory = TemporaryFolder()
+
+    @Test fun registeredTreeKeepsItsConfigAndClientUntilDestroyed() {
+        val key = "registered-config"
+        val config = DownloadConfig(segmentSizeBytes = 512, maxConcurrentRequests = 2)
+        val previous = Downloader.client
+        val client = OkHttpClient()
+        try {
+            Downloader.client = client
+            val root = Downloader.startDownloadGroup(key, config)
+            Downloader.client = null
+            assertSame(root, Downloader.findOrCreateDownloadGroup(key))
+            root.stop()
+            val branch = root.addGroup("nested")
+            assertSame(config, branch.config)
+            assertSame(client, branch.addTask("https://example.invalid", directory.newFile().path).client)
+
+            root.destroy()
+            val replacement = Downloader.findOrCreateDownloadGroup(key)
+            assertEquals(DownloadConfig(), replacement.config)
+            assertNull(replacement.client)
+        } finally {
+            Downloader.destroyGroup(key)
+            Downloader.client = previous
+        }
+    }
 
     @Test fun invalidSizesAndLimitsAreRejected() {
         assertNull(DownloadConfig().maxBytesPerSecond)

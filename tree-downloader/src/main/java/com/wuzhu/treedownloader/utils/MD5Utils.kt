@@ -32,9 +32,8 @@ object MD5Utils {
         val start = System.nanoTime()
         val md5sum = digest.digest()
         computeNanos += System.nanoTime() - start
-        val actual = ByteString.of(*md5sum)
         val millis = String.format(Locale.US, "%.3f", computeNanos / 1_000_000.0)
-        logger.info("MD5 file=${file.name} bytes=${file.length()} actual=${actual.hex()} md5ComputeMs=$millis")
-        return actual
+        logger.info("MD5 file=${file.name} bytes=${file.length()} md5ComputeMs=$millis")
+        return ByteString.of(*md5sum)
     }
 }

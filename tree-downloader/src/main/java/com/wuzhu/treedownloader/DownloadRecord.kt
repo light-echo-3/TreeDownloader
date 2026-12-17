@@ -1,6 +1,5 @@
 package com.wuzhu.treedownloader
 
-import okio.ByteString
 import java.io.*
 
 /** 同一份附属文件用于保存续传计划或已发布文件的校验记录。 */
@@ -19,37 +18,43 @@ internal data class PublishedFile(val url: String, val etag: String?, val size: 
         fun read(temp: File): PublishedFile? {
             val file = DownloadSegments.checkpoint(temp)
             if (!file.parentFile!!.exists()) return null
-            return file.openIfPresent()?.use { stream ->
-                val input = DataInputStream(stream.buffered())
-                try {
-                    if (input.readInt() != MAGIC) return null
-                    val url = input.readUTF()
-                    val etag = input.readUTF().ifEmpty { null }
-                    if (etag != null && !STRONG_ETAG.matches(etag)) return null
-                    val size = input.readLong()
-                    val checksum = input.readChecksum() ?: return null
-                    if (size < 0 || checksum == FileChecksum.Crc64(null) || input.read() != -1) return null
-                    PublishedFile(url, etag, size, checksum)
-                } catch (_: EOFException) {
-                    null
-                } catch (_: UTFDataFormatException) {
-                    null
-                } catch (_: InvalidRecord) {
-                    null
-                }
+            return readRecord(file) { input ->
+                if (input.readInt() != MAGIC) return@readRecord null
+                val url = input.readUTF()
+                val etag = input.readUTF().ifEmpty { null }
+                if (etag != null && !STRONG_ETAG.matches(etag)) return@readRecord null
+                val size = input.readLong()
+                val checksum = input.readChecksum() ?: return@readRecord null
+                if (size < 0 || checksum == FileChecksum.Crc64(null)) return@readRecord null
+                PublishedFile(url, etag, size, checksum)
             }
         }
     }
 }
 
-internal class InvalidRecord : IOException()
+private class InvalidRecord : IOException()
+
+/** 缺失或格式损坏的记录可重建，其他读写错误必须向上传递，避免误删断点。 */
+internal fun <T : Any> readRecord(file: File, decode: (DataInputStream) -> T?): T? =
+    file.openIfPresent()?.use { stream ->
+        val input = DataInputStream(stream.buffered())
+        try {
+            decode(input)?.takeIf { input.read() == -1 }
+        } catch (_: EOFException) {
+            null
+        } catch (_: UTFDataFormatException) {
+            null
+        } catch (_: InvalidRecord) {
+            null
+        }
+    }
 
 internal fun DataOutputStream.writeChecksum(value: FileChecksum?) {
     when (value) {
         null -> writeByte(0)
         is FileChecksum.Md5 -> {
             writeByte(2)
-            writeUTF(value.base64)
+            writeUTF(value.bytes.base64())
         }
         is FileChecksum.Crc64 -> {
             if (value.value == null) writeByte(3) else {
@@ -63,11 +68,7 @@ internal fun DataOutputStream.writeChecksum(value: FileChecksum?) {
 internal fun DataInputStream.readChecksum(): FileChecksum? = when (readUnsignedByte()) {
     0 -> null
     1 -> FileChecksum.Crc64(readLong().toULong())
-    2 -> {
-        val digest = readUTF()
-        if (ByteString.decodeBase64(digest)?.size() != 16) throw InvalidRecord()
-        FileChecksum.Md5(digest)
-    }
+    2 -> FileChecksum.Md5.fromBase64(readUTF()) ?: throw InvalidRecord()
     3 -> FileChecksum.Crc64(null)
     else -> throw InvalidRecord()
 }

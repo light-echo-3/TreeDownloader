@@ -56,6 +56,7 @@ class DownloadSegmentsRecoveryTest {
         assertTrue(checkpoint.renameTo(original))
         assertTrue(checkpoint.mkdir())
         assertThrows(IOException::class.java) { DownloadSegments.open(temp, version) }
+        assertThrows(IOException::class.java) { PublishedFile.read(temp) }
         assertTrue(checkpoint.isDirectory)
         assertArrayEquals(prefix, temp.readBytes())
         assertTrue(checkpoint.delete())
@@ -63,11 +64,32 @@ class DownloadSegmentsRecoveryTest {
         assertEquals(prefix.size.toLong(), DownloadSegments.open(temp, version).downloaded)
     }
 
+    private fun corruptions(record: ByteArray) = listOf(
+        record.copyOf(record.size - 1),
+        // 跳过 4 字节格式标识和 2 字节长度，破坏 URL 的首个 UTF 字节。
+        record.copyOf().apply { this[6] = 0xff.toByte() },
+        record + 0.toByte(),
+    )
+
     @Test fun truncatedAndMalformedCheckpointsAreRebuilt() {
-        for (bad in listOf(byteArrayOf(0x52, 0x58), byteArrayOf(0x52, 0x58, 0x53, 0x31, 0, 1, 0xff.toByte()))) {
-            val temp = partial()
-            DownloadSegments.checkpoint(temp).writeBytes(bad)
+        val temp = partial()
+        val checkpoint = DownloadSegments.checkpoint(temp)
+        for (bad in corruptions(checkpoint.readBytes())) {
+            temp.writeBytes(prefix)
+            checkpoint.writeBytes(bad)
             assertRebuilt(temp, version)
+        }
+    }
+
+    @Test fun malformedPublicationRecordsCannotValidateACachedFile() {
+        val temp = folder.newFile()
+        val record = PublishedFile(version.url, version.etag, version.size, FileChecksum.Crc64(1uL))
+        record.save(temp)
+        assertEquals(record, PublishedFile.read(temp))
+        val checkpoint = DownloadSegments.checkpoint(temp)
+        for (bad in corruptions(checkpoint.readBytes())) {
+            checkpoint.writeBytes(bad)
+            assertNull(PublishedFile.read(temp))
         }
     }
 
