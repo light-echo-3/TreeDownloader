@@ -147,6 +147,27 @@ class TreePerformanceTest {
         }
     }
 
+    @Test fun removingEmptyGroupsPreservesZeroByteCompletion() {
+        val tree = DownloadTree(DownloadConfig())
+        val root = DownloadGroup("root", tree, null, null)
+        try {
+            val branch = root.addGroup("branch")
+            val task = branch.addTask("http://example.invalid", folder.newFile().path)
+            tree.update { task.publish(NodeSnapshot(NodeState.Completed, 0, 0)) }
+            val empty = root.addGroup("empty")
+            empty.addGroup("nested")
+            empty.destroy()
+            assertEquals(listOf(branch), root.children)
+            assertEquals(NodeSnapshot(NodeState.Completed, 0, 0), root.snapshot.value)
+
+            root.addGroup("empty")
+            branch.destroy()
+            assertEquals(NodeSnapshot(NodeState.Idle, 0, 0), root.snapshot.value)
+        } finally {
+            root.destroy()
+        }
+    }
+
     @Test fun removingLastLeafDoesNotScanSiblings() {
         val members = CountingMembers()
         val root = DownloadGroup("root", DownloadTree(DownloadConfig()), null, null, members)

@@ -19,6 +19,7 @@ class PublishedFileTest {
     private val server = MockWebServer()
     private val target get() = File(directory.root, "target")
     private val temp get() = DownloadFiles(target.path).temp
+    private val staging get() = recordStagingFile(DownloadSegments.checkpoint(temp))
     private val tag = "\"one\""
     private val payload = "123456789"
     private val digest = ByteString.encodeUtf8(payload).md5()
@@ -193,9 +194,23 @@ class PublishedFileTest {
         assertNull(PublishedFile.read(temp))
     }
 
+    @Test fun cleanupRemovesAbandonedStagingFileButKeepsPublishedRecord() {
+        target.writeText(payload)
+        temp.parentFile!!.mkdirs()
+        val published = PublishedFile("https://example.test/asset", tag, target.length(), FileChecksum.Md5(digest))
+        published.save(temp)
+        staging.writeText("incomplete")
+        temp.writeText("partial")
+
+        assertTrue(Downloader.deleteTempFile(target.path))
+        assertFalse(staging.exists())
+        assertFalse(temp.exists())
+        assertEquals(published, PublishedFile.read(temp))
+        assertEquals(payload, target.readText())
+    }
+
     @Test fun missingCompletionRecordAfterRenameRecoversWithoutTrustingTheTarget() = runBlocking {
         temp.parentFile!!.mkdirs()
-        val staging = File(DownloadSegments.checkpoint(temp).path + ".new")
         assertTrue(staging.mkdir()) // 模拟文件已发布但尚未写入记录时发生的 IO 错误。
         server.enqueue(MockResponse().setBody(payload).setHeader("ETag", tag))
         target.writeText("previous")
@@ -255,7 +270,6 @@ class PublishedFileTest {
     @Test fun stopDuringRecordWriteCannotUndoPublication() = runBlocking {
         val mkfifo = File("/usr/bin/mkfifo")
         org.junit.Assume.assumeTrue("Requires POSIX FIFO", mkfifo.canExecute())
-        val staging = File(DownloadSegments.checkpoint(temp).path + ".new")
         staging.parentFile!!.mkdirs()
         assertEquals(0, ProcessBuilder(mkfifo.path, staging.path).start().waitFor())
         val root = DownloadGroup("publish")

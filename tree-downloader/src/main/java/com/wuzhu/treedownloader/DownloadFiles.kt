@@ -18,7 +18,7 @@ internal class DownloadFiles(path: String) {
     val temp = File(target.parentFile, WORK_DIR)
         .resolve(ByteString.encodeUtf8(target.name + '\u0000').sha256().hex())
     private val checkpoint = DownloadSegments.checkpoint(temp)
-    private val staging = File(checkpoint.path + ".new")
+    private val staging = recordStagingFile(checkpoint)
 
     fun reserve(): Boolean = synchronized(inUse) { inUse.add(target) }
 

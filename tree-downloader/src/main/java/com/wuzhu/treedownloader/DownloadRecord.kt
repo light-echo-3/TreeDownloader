@@ -73,8 +73,10 @@ internal fun DataInputStream.readChecksum(): FileChecksum? = when (readUnsignedB
     else -> throw InvalidRecord()
 }
 
+internal fun recordStagingFile(record: File) = File(record.path + ".new")
+
 internal fun writeRecord(record: File, write: (DataOutputStream) -> Unit) {
-    val staging = File(record.path + ".new")
+    val staging = recordStagingFile(record)
     staging.outputStream().use { file ->
         val output = DataOutputStream(file.buffered())
         write(output)

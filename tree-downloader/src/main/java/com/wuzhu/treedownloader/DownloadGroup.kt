@@ -240,11 +240,10 @@ class DownloadGroup internal constructor(
         if (destroyed) return
         if (child is DownloadGroup) groupKeys.remove(child.key)
         members.remove(child)
-        changed(child, previous, null)
+        if (previous != null) changed(child, previous, null)
     }
 
     internal fun changed(child: INode, before: NodeSnapshot?, after: NodeSnapshot?) {
-        if (before == after) return
         val aggregate = totals ?: return
         val previous = contribution
         val next = aggregate.replace(child, before, after)
