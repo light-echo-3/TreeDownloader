@@ -1,0 +1,586 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+  />
+  <title>.ranges 查看器 · TreeDownloader</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    :root {
+      color-scheme: light;
+      --ink: #1a3034;
+      --quiet: #576f72;
+      --line: #dae5e2;
+      --accent: #007463;
+      --pale: #e5f6ef;
+    }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: #f4f7f6;
+      font:
+        15px/1.55 system-ui,
+        'PingFang SC',
+        sans-serif;
+    }
+    main {
+      width: min(908px, 92%);
+      margin: 0 auto;
+      padding: 5vh 0;
+    }
+    header,
+    .flex,
+    nav {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    header,
+    .flex {
+      justify-content: space-between;
+    }
+    header {
+      margin-bottom: 24px;
+    }
+    .brand {
+      color: var(--accent);
+      font:
+        bold 13px/1.6 ui-monospace,
+        monospace;
+      letter-spacing: 0.06em;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+    }
+    h1 {
+      font-size: 30px;
+      font-weight: 680;
+      letter-spacing: -0.03em;
+    }
+    h2 {
+      font-size: 18px;
+    }
+    button {
+      cursor: pointer;
+      font: inherit;
+      font-weight: 550;
+      background: white;
+      color: var(--ink);
+      padding: 7px 13px;
+      border: 1px solid #cddbd7;
+      border-radius: 8px;
+    }
+    button:hover {
+      background: #f3fcf9;
+      border-color: var(--accent);
+    }
+    button:focus-visible {
+      outline: 3px solid #5ab59e;
+    }
+    button.primary {
+      background: var(--accent);
+      color: white;
+      padding: 11px 20px;
+      border: 0;
+    }
+    button.primary:hover {
+      background: #005f50;
+    }
+    button[aria-pressed='true'] {
+      background: var(--pale);
+      color: #036552;
+      border-color: #aadacd;
+    }
+    nav {
+      margin: 10px 0 14px;
+      font-size: 13px;
+    }
+    nav span {
+      margin-left: auto;
+      color: var(--quiet);
+    }
+    article {
+      background: white;
+      border-radius: 14px;
+      border: 1px solid var(--line);
+      padding: clamp(16px, 4vw, 34px);
+      box-shadow: 0 5px 15px #23443f06;
+    }
+    small,
+    .note,
+    footer {
+      color: var(--quiet);
+      font-size: 13px;
+    }
+    footer {
+      padding: 16px 1px;
+    }
+    h2 span {
+      font:
+        600 13px ui-monospace,
+        monospace;
+      color: var(--accent);
+      margin-left: 10px;
+      background: var(--pale);
+      border-radius: 5px;
+      padding: 4px 7px;
+      vertical-align: 2px;
+    }
+    #source {
+      margin: 9px 0 22px;
+      overflow-wrap: anywhere;
+    }
+    h3 {
+      font-size: 21px;
+      font-weight: 600;
+      margin: 10px 0;
+      overflow-wrap: anywhere;
+    }
+    dl {
+      margin: 16px 0 0;
+    }
+    dl > div {
+      display: grid;
+      grid-template-columns: 110px 1fr;
+      gap: 12px;
+      border-top: 1px solid var(--line);
+      padding: 14px 0;
+    }
+    dt {
+      color: var(--quiet);
+      font-size: 14px;
+    }
+    dd,
+    td,
+    pre {
+      margin: 0;
+      font:
+        14px/1.6 ui-monospace,
+        'SFMono-Regular',
+        Consolas,
+        monospace;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+    dd {
+      min-width: 0;
+    }
+    #seg {
+      margin: 10px 0;
+    }
+    #summary {
+      margin: 14px 0;
+      font-weight: 600;
+    }
+    progress {
+      width: 100%;
+      accent-color: var(--accent);
+      display: block;
+      height: 12px;
+      margin-top: 5px;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      white-space: nowrap;
+      text-align: right;
+    }
+    td,
+    th {
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    td:first-child,
+    th:first-child {
+      text-align: left;
+    }
+    th {
+      background: #f4f8f6;
+      color: var(--quiet);
+      font-size: 13px;
+    }
+    #pages {
+      margin: 12px 0;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    details {
+      margin-top: 12px;
+      border-top: 1px solid var(--line);
+      padding-top: 15px;
+    }
+    summary {
+      cursor: pointer;
+      color: var(--accent);
+      font-weight: 600;
+    }
+    pre {
+      margin-top: 14px;
+      padding: 18px;
+      background: #f5f8f7;
+      max-height: 360px;
+      overflow: auto;
+      border-radius: 8px;
+    }
+    #error {
+      color: #952b17;
+      background: #fff1e9;
+      padding: 16px;
+      border-radius: 8px;
+    }
+    body.hover article {
+      outline: 3px dashed var(--accent);
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 650px) {
+      nav span {
+        width: 100%;
+        margin: 0;
+      }
+      dl > div {
+        grid-template-columns: 1fr;
+        gap: 4px;
+      }
+      h1 {
+        font-size: 24px;
+      }
+      h3 {
+        font-size: 17px;
+      }
+      header {
+        margin-bottom: 12px;
+      }
+      main {
+        padding-top: 24px;
+      }
+      #save {
+        font-size: 13px;
+      }
+    }
+  </style>
+  <main>
+    <header>
+      <div>
+        <div class="brand">TreeDownloader</div>
+        <h1>.ranges 查看器</h1>
+      </div>
+      <button class="primary" id="open">打开文件</button><input id="file" type="file" hidden />
+    </header>
+    <nav>
+      <button id="real">Pixel 7 完成记录</button><button id="mock">模拟分块断点</button
+      ><span>也可拖入 .ranges 文件 · 仅在本机读取</span>
+    </nav>
+    <p id="error" role="alert" hidden></p>
+    <article id="view">
+      <div class="flex">
+        <h2 id="kind"></h2>
+        <button id="save">导出 JSON</button>
+      </div>
+      <p id="source" class="note"></p>
+      <h3 id="name"></h3>
+      <div id="summary" hidden></div>
+      <dl id="fields"></dl>
+      <section id="seg" hidden>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>分块</th>
+                <th>起点</th>
+                <th>终点（不含）</th>
+                <th>下次写入位置</th>
+                <th>进度</th>
+                <th>CRC32</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+        <div id="pages" class="flex">
+          <button id="prev">上一页</button><small id="page"></small><button id="next">下一页</button>
+        </div>
+      </section>
+      <p id="hint" class="note"></p>
+      <details id="details">
+        <summary>查看 JSON</summary>
+        <pre id="json"></pre>
+      </details>
+    </article>
+    <footer>
+      记录位于目标文件同级的 .treedownloader 隐藏目录。这里只读取记录，未重新校验数据文件。分享前请检查 URL
+      是否包含凭据。
+    </footer>
+  </main>
+  <script>
+    'use strict';
+    // 与 DownloadRecord.kt、DownloadSegments.kt 中的 DataOutputStream 写入顺序一致。
+    // 64 位数值以十进制字符串导出，避免 JSON 读取方丢失精度。
+    function parseRanges(buffer) {
+      const data = new DataView(buffer);
+      let p = 0;
+      function check(ok, msg) {
+        if (!ok) throw new Error(msg + '（位置 ' + p + '）');
+      }
+      function take(n) {
+        check(p + n <= data.byteLength, '记录被截断');
+        p += n;
+        return p - n;
+      }
+      const u8 = () => data.getUint8(take(1));
+      const u32 = () => data.getUint32(take(4));
+      const long = () => data.getBigInt64(take(8));
+      // Java writeUTF 使用 Modified UTF-8，补充字符按 UTF-16 代理对分别编码。
+      function utf() {
+        const n = data.getUint16(take(2));
+        const bytes = new Uint8Array(buffer, take(n), n);
+        let i = 0,
+          s = '';
+        function tail() {
+          const b = bytes[i++];
+          check((b & 192) === 128, '字符串编码错误');
+          return b & 63;
+        }
+        while (i < n) {
+          const b = bytes[i++];
+          let c = b;
+          if ((b & 224) === 192) c = ((b & 31) << 6) | tail();
+          else if ((b & 240) === 224) c = ((b & 15) << 12) | (tail() << 6) | tail();
+          else check(b < 128, '字符串编码错误');
+          s += String.fromCharCode(c);
+        }
+        return s;
+      }
+      const format = String.fromCharCode(u8(), u8(), u8(), u8());
+      const partial = format === 'RXS3';
+      check(partial || format === 'RXP1', '无法识别文件，请选择 RXS3 断点或 RXP1 完成记录');
+      const url = utf(),
+        etag = utf() || null,
+        size = long();
+      check(size >= 0n, '文件大小无效');
+      check((!partial && !etag) || /^"[!#-~]*"$/.test(etag || ''), 'ETag 无效');
+      const record = { format, url, etag, sizeBytes: String(size) };
+      if (partial) {
+        const count = u32();
+        check(count >= 1 && count <= 65_536 && count <= size, '分块数量无效');
+        let next = 0n,
+          committed = 0n;
+        record.segments = Array.from({ length: count }, (_, i) => {
+          const start = long(),
+            endExclusive = long(),
+            offset = long();
+          const crc32 = u32().toString(16).padStart(8, '0');
+          check(
+            start === next &&
+              start < endExclusive &&
+              endExclusive <= size &&
+              offset >= start &&
+              offset <= endExclusive,
+            '第 ' + (i + 1) + ' 块的范围或进度无效',
+          );
+          next = endExclusive;
+          committed += offset - start;
+          return { start: String(start), endExclusive: String(endExclusive), offset: String(offset), crc32 };
+        });
+        check(next === size, '分块未覆盖完整文件');
+        record.committedBytes = String(committed);
+      }
+      const kind = u8();
+      if (kind === 1) record.checksum = { type: 'CRC64', value: String(data.getBigUint64(take(8))) };
+      else if (kind === 2) {
+        let bytes;
+        try {
+          bytes = atob(utf().replace(/-/g, '+').replace(/_/g, '/'));
+        } catch (e) {
+          if (e.name === 'InvalidCharacterError') throw new Error('MD5 编码无效');
+          throw e;
+        }
+        check(bytes.length === 16, 'MD5 长度无效');
+        record.checksum = {
+          type: 'MD5',
+          value: Array.from(bytes, (b) => b.charCodeAt(0).toString(16).padStart(2, '0')).join(''),
+        };
+      } else if (partial && kind === 0) record.checksum = null;
+      else if (partial && kind === 3) record.checksum = { type: 'CRC64', value: null };
+      else check(false, '校验值标记无效');
+      check(p === data.byteLength, '记录末尾有多余字节');
+      return record;
+    }
+    const $ = (id) => document.getElementById(id);
+    // 示例为 Demo 文件的完成记录和模拟的三块断点，均通过同一解析器读取。
+    const realName = '659ddfc82484fa96c5bf8203b4c9114e12ad3afef6de89d491517cd0ae965da7.ranges';
+    const samples = {
+      real: 'UlhQMQCNaHR0cHM6Ly90aWV0aWUtc3RhdGljLXJlcy5vc3MtY24taGFuZ3pob3UuYWxpeXVuY3MuY29tL2dhbWVzL2dhbWUvdGVzdC9qaF9mbG93ZXJfc2hvcC93ZWItbW9iaWxlX2Zsb3dlcl9zaG9wXzEuMC4wLjExMl8xNF8yMDI2MTExMl8xNzAyMzAuemlwACQiOUNBOTVFMkMyOEY2Rjk3RDNFQTMzM0M4MkE4MDg4QzAtNCIAAAAAAhxxSwFp8n3J6JmCcg==',
+      mock: 'UlhTMwAxaHR0cHM6Ly9leGFtcGxlLmNvbS/oirHlm63toLztvLsv5YiG5Z2X5pWw5o2uLmJpbgAEInYxIgAAAAAAAAAYAAAAAwAAAAAAAAAAAAAAAAAAAAgAAAAAAAAACK7vKlAAAAAAAAAACAAAAAAAAAAQAAAAAAAAAAzgJ7Z8AAAAAAAAABAAAAAAAAAAGAAAAAAAAAAQAAAAAAA=',
+    };
+    function node(tag, content) {
+      const el = document.createElement(tag);
+      el.textContent = content;
+      return el;
+    }
+    function field(label, value) {
+      const row = document.createElement('div');
+      row.append(node('dt', label), node('dd', value));
+      $('fields').append(row);
+    }
+    const amount = (s) => BigInt(s).toLocaleString('en-US') + ' 字节';
+    function progress(a, b) {
+      return Number((BigInt(a) * 10000n) / BigInt(b)) / 100 + '%';
+    }
+    let record,
+      filename,
+      page,
+      request = 0;
+    const step = 100;
+    function renderPage(index) {
+      const list = record.segments;
+      page = index;
+      const count = Math.ceil(list.length / step);
+      $('pages').hidden = count === 1;
+      $('prev').disabled = index === 0;
+      $('next').disabled = index >= count - 1;
+      $('page').textContent = page + 1 + ' / ' + count;
+      $('rows').replaceChildren();
+      list.slice(page * step, (page + 1) * step).forEach(({ start, endExclusive, offset, crc32 }, i) => {
+        const tr = document.createElement('tr');
+        for (const val of [
+          page * step + i + 1,
+          start,
+          endExclusive,
+          offset,
+          progress(BigInt(offset) - BigInt(start), BigInt(endExclusive) - BigInt(start)),
+          crc32,
+        ])
+          tr.append(node('td', val));
+        $('rows').append(tr);
+      });
+    }
+    function render(buffer, name, source) {
+      const r = parseRanges(buffer);
+      record = r;
+      filename = name;
+      const partial = !!r.segments;
+      $('kind').textContent = partial ? '续传断点' : '完成记录';
+      $('kind').append(node('span', r.format));
+      $('name').textContent = r.url.split(/[?#]/)[0].split('/').pop() || '未命名资源';
+      $('source').textContent = source + ' · ' + amount(buffer.byteLength) + ' · ' + name;
+      $('fields').replaceChildren();
+      field(
+        '文件大小',
+        amount(r.sizeBytes) +
+          (BigInt(r.sizeBytes) >= 1048576n
+            ? '  (' + (Number(r.sizeBytes) / 1048576).toFixed(2) + ' MiB)'
+            : ''),
+      );
+      field('URL', r.url);
+      field('ETag', r.etag || '未记录');
+      field(r.checksum?.type || '整文件校验值', r.checksum ? (r.checksum.value ?? '无有效校验值') : '未记录');
+      $('summary').hidden = $('seg').hidden = !partial;
+      if (partial) {
+        $('summary').textContent =
+          progress(r.committedBytes, r.sizeBytes) +
+          ' 已提交  ·  ' +
+          amount(r.committedBytes) +
+          ' / ' +
+          amount(r.sizeBytes) +
+          '  ·  ' +
+          r.segments.length +
+          ' 块';
+        const bar = document.createElement('progress');
+        bar.max = Number(r.sizeBytes);
+        bar.value = Number(r.committedBytes);
+        bar.setAttribute('aria-label', '断点进度');
+        $('summary').append(bar);
+        renderPage(0);
+      }
+      $('hint').textContent = partial
+        ? '位置从 0 开始，单位为字节。进度只包含已写入断点的部分。'
+        : '文件发布后，完成记录会覆盖断点，不再保存各分块的进度和 CRC32。';
+      $('details').open = false;
+      $('json').textContent = '';
+      $('view').hidden = false;
+      $('error').hidden = true;
+    }
+    function error(e) {
+      record = null;
+      $('view').hidden = true;
+      $('error').hidden = false;
+      $('error').textContent = '无法读取文件。' + e.message;
+    }
+    function select(id) {
+      for (const key of Object.keys(samples)) $(key).setAttribute('aria-pressed', String(key === id));
+      return ++request;
+    }
+    function sample(id) {
+      select(id);
+      try {
+        const bin = Uint8Array.from(atob(samples[id]), (c) => c.charCodeAt(0));
+        if (id === 'real') render(bin.buffer, realName, 'Pixel 7 真机样本');
+        else render(bin.buffer, 'example-progress.ranges', '模拟数据');
+      } catch (e) {
+        error(e);
+      }
+    }
+    async function openFile(file) {
+      if (!file) return;
+      const id = select('');
+      try {
+        if (file.size > 2 * 1024 * 1024) throw new Error('超出当前记录格式的大小上限，请选择 .ranges 文件。');
+        const buffer = await file.arrayBuffer();
+        if (id === request) render(buffer, file.name, '本地文件');
+      } catch (e) {
+        if (id === request) error(e);
+      }
+    }
+    $('real').onclick = () => sample('real');
+    $('mock').onclick = () => sample('mock');
+    $('prev').onclick = () => renderPage(page - 1);
+    $('next').onclick = () => renderPage(page + 1);
+    $('open').onclick = () => $('file').click();
+    $('file').onchange = (e) => {
+      openFile(e.target.files[0]);
+      e.target.value = '';
+    };
+    $('details').ontoggle = () => {
+      if ($('details').open && record) $('json').textContent = JSON.stringify(record, null, 2);
+    };
+    $('save').onclick = () => {
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(record, null, 2) + '\n'], { type: 'application/json' }),
+      );
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename + '.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+    };
+    document.ondragover = (e) => {
+      e.preventDefault();
+      document.body.classList.add('hover');
+    };
+    document.ondragleave = (e) => {
+      if (!e.relatedTarget) document.body.classList.remove('hover');
+    };
+    document.ondrop = (e) => {
+      e.preventDefault();
+      document.body.classList.remove('hover');
+      openFile(e.dataTransfer.files[0]);
+    };
+    sample('real');
+  </script>
+</html>
