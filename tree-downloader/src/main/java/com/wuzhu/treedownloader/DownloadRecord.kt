@@ -1,6 +1,10 @@
 package com.wuzhu.treedownloader
 
+import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
 import java.io.*
+import java.nio.file.Files
+import java.nio.file.LinkOption
 
 /** 同一份附属文件用于保存续传计划或已发布文件的校验记录。 */
 internal data class PublishedFile(val url: String, val etag: String?, val size: Long, val checksum: FileChecksum) {
@@ -15,9 +19,21 @@ internal data class PublishedFile(val url: String, val etag: String?, val size: 
     companion object {
         private const val MAGIC = 0x52585031
 
+        // 仅用于提前排除大小不符的本地文件。记录不可读时仍可用调用方的 MD5 离线校验。
+        fun sizeFromRecord(file: File, md5: FileChecksum.Md5): Long? = try {
+            // 可选的大小查询无需区分文件缺失与权限错误，避免旧版 Android 枚举目录。
+            if (file.isFile) readFile(file)?.takeIf { it.checksum == md5 }?.size else null
+        } catch (_: IOException) {
+            null
+        }
+
         fun read(temp: File): PublishedFile? {
             val file = DownloadSegments.checkpoint(temp)
             if (!file.parentFile!!.exists()) return null
+            return readFile(file)
+        }
+
+        private fun readFile(file: File): PublishedFile? {
             return readRecord(file) { input ->
                 if (input.readInt() != MAGIC) return@readRecord null
                 val url = input.readUTF()
@@ -86,13 +102,21 @@ internal fun writeRecord(record: File, write: (DataOutputStream) -> Unit) {
     if (!staging.renameTo(record)) throw IOException("无法替换下载记录：$record")
 }
 
-internal fun File.openIfPresent(): FileInputStream? = try {
-    inputStream()
-} catch (error: FileNotFoundException) {
-    // 文件不存在、访问失败或路径指向目录时，java.io 都可能抛出此异常。
-    // 成功列出父目录即可确认文件是否不存在，无需截断任何文件。
-    if (exists()) throw error
-    val names = absoluteFile.parentFile?.list() ?: throw error
-    if (name in names) throw error
-    null
+@ChecksSdkIntAtLeast(api = 26)
+private fun supportsNioFiles() = System.getProperty("java.vm.name") != "Dalvik" || Build.VERSION.SDK_INT >= 26
+
+internal fun File.openIfPresent(): FileInputStream? {
+    if (supportsNioFiles()) {
+        // 只有确认路径不存在才可重建。权限错误和断开的符号链接都交给打开操作报告。
+        return if (Files.notExists(toPath(), LinkOption.NOFOLLOW_LINKS)) null else inputStream()
+    }
+    // 旧版 Android 无法通过 FileNotFoundException 区分文件缺失和访问失败。
+    return try {
+        inputStream()
+    } catch (error: FileNotFoundException) {
+        if (exists()) throw error
+        val names = absoluteFile.parentFile?.list() ?: throw error
+        if (name in names) throw error
+        null
+    }
 }

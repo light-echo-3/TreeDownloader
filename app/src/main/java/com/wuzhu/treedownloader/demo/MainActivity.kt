@@ -108,8 +108,9 @@ class MainActivity : AppCompatActivity() {
             val url = OssNetwork.base.newBuilder().apply { parts.forEach { addPathSegment(it) } }.build()
             val file = File(destination, relative)
             val md5 = entry.optString("md5").takeIf { it.isNotBlank() }
-            if (md5 == null || !file.isFile || file.length() != entry.getLong("size")) networkFiles++
-            group.addTask(url.toString(), file.path, md5)
+            val size = entry.getLong("size")
+            if (md5 == null || !file.isFile || file.length() != size) networkFiles++
+            group.addTask(url.toString(), file.path, md5, expectedSize = size)
         }
         return networkFiles
     }

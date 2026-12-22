@@ -17,7 +17,7 @@ internal class DownloadFiles(path: String) {
     // 保留文件名末尾的空字符，确保已有断点仍能按原路径找到。
     val temp = File(target.parentFile, WORK_DIR)
         .resolve(ByteString.encodeUtf8(target.name + '\u0000').sha256().hex())
-    private val checkpoint = DownloadSegments.checkpoint(temp)
+    val checkpoint = DownloadSegments.checkpoint(temp)
     private val staging = recordStagingFile(checkpoint)
 
     fun reserve(): Boolean = synchronized(inUse) { inUse.add(target) }

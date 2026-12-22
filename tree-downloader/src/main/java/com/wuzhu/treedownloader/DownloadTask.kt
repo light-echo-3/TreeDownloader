@@ -28,13 +28,18 @@ class DownloadTask internal constructor(
     private val tree: DownloadTree,
     parent: DownloadGroup?,
     private val files: DownloadFiles = DownloadFiles(localFileName),
+    /** 清单指定的整文件字节数。提供时，缓存和新下载的文件都必须符合。 */
+    val expectedSize: Long? = null,
 ) : INode {
     @JvmOverloads
-    constructor(downloadUrl: String, localFileName: String, md5: String? = null, config: DownloadConfig = DownloadConfig()) :
-        this(downloadUrl, localFileName, md5, DownloadTree(config), null)
+    constructor(
+        downloadUrl: String, localFileName: String, md5: String? = null,
+        config: DownloadConfig = DownloadConfig(), expectedSize: Long? = null,
+    ) : this(downloadUrl, localFileName, md5, DownloadTree(config), null, expectedSize = expectedSize)
 
     init {
         require(downloadUrl.isNotBlank() && localFileName.isNotBlank())
+        require(expectedSize == null || expectedSize >= 0) { "预期文件大小不能为负数" }
     }
 
     companion object {
@@ -203,16 +208,21 @@ class DownloadTask internal constructor(
         private suspend fun transfer() {
             val expected = FileChecksum.Md5.fromHex(md5)
             val cached = expected != null && withContext(Dispatchers.IO) {
-                destination.isFile && FileChecksum.matches(destination, expected, job)
+                if (!destination.isFile) return@withContext false
+                val size = expectedSize ?: PublishedFile.sizeFromRecord(files.checkpoint, expected)
+                (size == null || destination.length() == size) && FileChecksum.matches(destination, expected, job)
             }
             if (cached) return completeFromCache()
 
             val transfer = RangeTransfer(
                 httpClient ?: defaultDownloadClient, downloadUrl, requestHeaders, tree, temp,
-                onRunning = ::onRunning, progress = ::onProgress,
+                onRunning = ::onRunning, progress = ::onProgress, expectedSize = expectedSize,
             )
             try {
-                val remote = transfer.download(destination.takeIf { expected == null }) ?: return completeFromCache()
+                val candidate = destination.takeIf {
+                    expected == null && (expectedSize == null || it.length() == expectedSize)
+                }
+                val remote = transfer.download(candidate) ?: return completeFromCache()
                 withContext(Dispatchers.IO) { publishFile(remote, expected) }
             } catch (error: ChecksumMismatch) {
                 files.deletePartial()

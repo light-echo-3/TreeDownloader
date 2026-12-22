@@ -98,11 +98,14 @@ class DownloadGroup internal constructor(
         }
     }
 
-    fun addTask(downloadUrl: String, localFileName: String, md5: String? = null): DownloadTask {
+    @JvmOverloads
+    fun addTask(
+        downloadUrl: String, localFileName: String, md5: String? = null, expectedSize: Long? = null,
+    ): DownloadTask {
         val files = DownloadFiles(localFileName)
         return tree.update {
             check(!destroyed) { "下载组已销毁" }
-            val task = DownloadTask(downloadUrl, localFileName, md5, tree, this, files)
+            val task = DownloadTask(downloadUrl, localFileName, md5, tree, this, files, expectedSize)
             task.client = client
             task.addHeaders(headers)
             members.add(task)
