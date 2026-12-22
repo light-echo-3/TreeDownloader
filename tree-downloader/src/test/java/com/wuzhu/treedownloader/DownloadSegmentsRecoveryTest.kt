@@ -1,6 +1,12 @@
 package com.wuzhu.treedownloader
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
+import java.io.RandomAccessFile
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assume.assumeFalse
 import org.junit.Rule
 import org.junit.Test
@@ -97,20 +103,42 @@ class DownloadSegmentsRecoveryTest {
         assertRebuilt(partial(), version.copy(etag = "\"v2\""))
     }
 
-    @Test fun siblingCannotCommitFailedWritesWhileCancellationIsPending() {
+    @Test fun writesDuringSyncAreOnlyIncludedInTheNextCheckpoint() = runBlocking {
         val temp = folder.newFile()
         val plan = DownloadSegments.open(temp, version, segmentSizeBytes = 5)
         val (first, second) = plan.segments
-        temp.writeText("1234567890")
-        assertThrows(IOException::class.java) {
-            plan.checkpointWritten(first, first.endExclusive, java.io.FileDescriptor(), ByteArray(5)) { _, _, _ -> fail() }
-        }
-        java.io.RandomAccessFile(temp, "rw").use { file ->
-            assertThrows(IOException::class.java) {
-                plan.checkpointWritten(second, second.endExclusive, file.fd, ByteArray(5)) { _, _, _ -> fail() }
+        val syncing = CountDownLatch(1)
+        val added = CountDownLatch(1)
+        RandomAccessFile(temp, "rw").use { firstFile ->
+            firstFile.writeBytes("ab")
+            plan.record(first, 2, "ab".toByteArray())
+            val commit = async(Dispatchers.IO) {
+                plan.flush({
+                    firstFile.fd.sync()
+                    syncing.countDown()
+                    check(added.await(3, TimeUnit.SECONDS))
+                }) { bytes, _, _ -> assertEquals(2L, bytes) }
             }
+            try {
+                assertTrue(syncing.await(3, TimeUnit.SECONDS))
+                firstFile.writeBytes("c")
+                plan.record(first, 3, "c".toByteArray())
+                RandomAccessFile(temp, "rw").use { secondFile ->
+                    secondFile.seek(5)
+                    secondFile.writeBytes("12345")
+                    plan.record(second, 10, "12345".toByteArray())
+                }
+            } finally {
+                added.countDown()
+            }
+            commit.await()
+            assertEquals(2L, plan.downloaded)
+            val saved = DownloadSegments.open(temp, version)
+            assertEquals(listOf(2L, 5L), saved.segments.map { it.nextOffset })
+            plan.flush({ firstFile.fd.sync() }) { bytes, _, _ -> assertEquals(8L, bytes) }
+            assertEquals(8L, DownloadSegments.open(temp, version).downloaded)
+            plan.flush({ fail("没有新写入不应同步") }) { _, _, _ -> fail() }
         }
-        assertEquals(0L, DownloadSegments.open(temp, version).downloaded)
     }
 
     @Test fun failedRecordReplacementKeepsThePreviousCheckpointUntilReopen() {
@@ -122,7 +150,7 @@ class DownloadSegmentsRecoveryTest {
         assertTrue(staging.mkdir())
         assertThrows(IOException::class.java) { plan.saveTestOffset(temp, segment, version.size) }
         assertTrue(staging.delete())
-        assertThrows(IOException::class.java) { plan.saveTestOffset(temp, segment, version.size) }
+        assertEquals(prefix.size.toLong(), plan.downloaded)
         val resumed = DownloadSegments.open(temp, version)
         assertEquals(prefix.size.toLong(), resumed.downloaded)
         resumed.saveTestOffset(temp, resumed.segments.single(), version.size)
@@ -137,17 +165,20 @@ class DownloadSegmentsRecoveryTest {
         val half = ByteArray(512 * 1024)
         java.io.RandomAccessFile(temp, "rw").use { file ->
             file.write(half)
-            plan.checkpointWritten(first, half.size.toLong(), file.fd, half) { _, _, _ -> }
+            plan.record(first, half.size.toLong(), half)
             file.seek(second.start)
             file.write(half)
-            plan.checkpointWritten(second, second.start + half.size, file.fd, half) { _, _, _ -> }
+            plan.record(second, second.start + half.size, half)
+            assertEquals(0L, plan.downloaded)
+            plan.flush({ file.fd.sync() }) { _, _, _ -> }
         }
         val persisted = DownloadSegments.open(temp, large)
         assertEquals(listOf(half.size.toLong(), second.start + half.size), persisted.segments.map { it.nextOffset })
         val before = DownloadSegments.checkpoint(temp).readBytes()
-        val remainder = ByteArray((first.endExclusive - first.writtenOffset).toInt())
+        val remainder = ByteArray((first.endExclusive - first.written.offset).toInt())
         assertThrows(IOException::class.java) {
-            plan.checkpointWritten(first, first.endExclusive, java.io.FileDescriptor(), remainder) { _, _, _ -> fail() }
+            plan.record(first, first.endExclusive, remainder)
+            plan.flush({ throw IOException("sync") }) { _, _, _ -> fail() }
         }
         assertArrayEquals(before, DownloadSegments.checkpoint(temp).readBytes())
         assertEquals(persisted.snapshot(), plan.snapshot())
@@ -162,10 +193,10 @@ class DownloadSegmentsRecoveryTest {
 
 internal fun DownloadSegments.saveTestOffset(temp: File, segment: DownloadSegment, offset: Long) {
     java.io.RandomAccessFile(temp, "rw").use { file ->
-        file.seek(segment.writtenOffset)
-        val bytes = ByteArray((offset - segment.writtenOffset).toInt())
+        file.seek(segment.written.offset)
+        val bytes = ByteArray((offset - segment.written.offset).toInt())
         file.readFully(bytes)
-        checkpointWritten(segment, offset, file.fd, bytes) { _, _, _ -> }
-        flush(file.fd) { _, _, _ -> }
+        record(segment, offset, bytes)
+        flush({ file.fd.sync() }) { _, _, _ -> }
     }
 }

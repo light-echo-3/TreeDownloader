@@ -1,5 +1,7 @@
 package com.wuzhu.treedownloader
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -148,7 +150,7 @@ internal class RangeTransfer(
         )
     }
 
-    private suspend fun receiveFirstRange(job: Job, response: Response): Probe.Full {
+    private suspend fun CoroutineScope.receiveFirstRange(job: Job, response: Response): Probe.Full {
         val match = WHOLE_RANGE.matchEntire(response.headers("Content-Range").singleOrNull().orEmpty()) ?: throw UnsafeRange()
         val size = match.groupValues[2].toLongOrNull() ?: throw UnsafeRange()
         if (size <= 0 || match.groupValues[1].toLongOrNull() != size - 1) throw UnsafeRange()
@@ -157,7 +159,9 @@ internal class RangeTransfer(
         val body = rangeBody(response, version, 0, size)
         val plan = DownloadSegments.open(temp, version, checksum = meta.checksum)
         progress(0, size, plan.snapshot())
-        writeRange(job, body, plan, plan.segments.single())
+        plan.transfer(this, ::openTemp, progress) { openSegment ->
+            writeRange(job, body, plan, plan.segments.single(), openSegment)
+        }
         return Probe.Full(completedRanges(plan))
     }
 
@@ -182,15 +186,17 @@ internal class RangeTransfer(
             DownloadSegments.open(temp, version, tree.config.segmentSizeBytes, probe.checksum, coroutineContext.job)
         }
         progress(plan.downloaded, version.size, plan.snapshot())
+        val pending = plan.segments.filter { it.nextOffset < it.endExclusive }
+        val rangeClient = conditionalClient(version.url, "If-Range", version.etag)
+        val work = pending.iterator()
         coroutineScope {
-            val pending = plan.segments.filter { it.nextOffset < it.endExclusive }
-            val rangeClient = conditionalClient(version.url, "If-Range", version.etag)
-            val work = pending.iterator()
-            repeat(minOf(pending.size, tree.config.maxConcurrentRequests)) {
-                launch {
-                    while (true) {
-                        val segment = synchronized(work) { if (work.hasNext()) work.next() else null } ?: break
-                        downloadSegment(plan, segment, rangeClient)
+            plan.transfer(this, ::openTemp, progress) { openSegment ->
+                repeat(minOf(pending.size, tree.config.maxConcurrentRequests)) {
+                    launch {
+                        while (true) {
+                            val segment = synchronized(work) { if (work.hasNext()) work.next() else null } ?: break
+                            downloadSegment(plan, segment, rangeClient, openSegment)
+                        }
                     }
                 }
             }
@@ -206,7 +212,9 @@ internal class RangeTransfer(
         return RemoteFile(version.url, version.etag, version.size, plan.checksum)
     }
 
-    private suspend fun downloadSegment(plan: DownloadSegments, segment: DownloadSegment, rangeClient: OkHttpClient) {
+    private suspend fun downloadSegment(
+        plan: DownloadSegments, segment: DownloadSegment, rangeClient: OkHttpClient, openSegment: () -> RandomAccessFile,
+    ) {
         val version = plan.version
         val offset = segment.nextOffset
         val end = segment.endExclusive - 1
@@ -221,7 +229,7 @@ internal class RangeTransfer(
             }
             val body = rangeBody(response, version, offset, segment.endExclusive)
             plan.remember(FileChecksum.from(response, wholeBody = offset == 0L && segment.endExclusive == version.size))
-            writeRange(job, body, plan, segment)
+            writeRange(job, body, plan, segment, openSegment)
         }
     }
 
@@ -234,21 +242,30 @@ internal class RangeTransfer(
         return body
     }
 
-    private suspend fun writeRange(job: Job, body: ResponseBody, plan: DownloadSegments, segment: DownloadSegment) {
+    private fun openTemp() = RandomAccessFile(temp, "rw")
+
+    private suspend fun writeRange(
+        job: Job, body: ResponseBody, plan: DownloadSegments, segment: DownloadSegment, openSegment: () -> RandomAccessFile,
+    ) {
         val input = body.byteStream()
         var position = segment.nextOffset
-        RandomAccessFile(temp, "rw").use { file ->
-            file.seek(position)
+        var output: RandomAccessFile? = null
+        try {
             input.readBatches(job, tree.rateLimiter, segment.endExclusive - position) { buffer, count ->
+                val file = output ?: openSegment().also {
+                    output = it
+                    it.seek(position)
+                }
                 file.write(buffer, 0, count)
                 position += count
                 if (position == segment.endExclusive) {
                     if (input.read() != -1) throw UnsafeRange()
                     job.ensureActive()
                 }
-                plan.checkpointWritten(segment, position, file.fd, buffer, progress)
+                plan.record(segment, position, buffer)
             }
-            if (position != segment.endExclusive) throw EOFException("分块响应提前结束")
+        } finally {
+            output?.close()
         }
     }
 
@@ -325,7 +342,7 @@ internal class RangeTransfer(
         return value.toLongOrNull() ?: throw IOException("无效的 Content-Length")
     }
 
-    private suspend fun <T> withRequestPermit(block: suspend (Job) -> T): T = tree.permits.withPermit {
+    private suspend fun <T> withRequestPermit(block: suspend CoroutineScope.(Job) -> T): T = tree.permits.withPermit {
         withContext(Dispatchers.IO) {
             val job = coroutineContext.job
             job.ensureActive()
@@ -360,14 +377,19 @@ internal suspend fun InputStream.readBatches(
     var received = 0L
     var buffered = 0
     while (received < limit) {
-        job.ensureActive()
         // 首包或慢速响应提前写出后，后续批次仍对齐 64 KiB 边界。
         val space = limiter?.bufferSize ?: (WRITE_BYTES - (received % WRITE_BYTES).toInt())
         val count = try {
-            read(buffer, buffered, minOf(limit - received, space.toLong()).toInt())
+            job.ensureActive()
+            val bytes = read(buffer, buffered, minOf(limit - received, space.toLong()).toInt())
+            if (bytes < 0 && rangeBytes != null) throw EOFException("分块响应提前结束")
+            bytes
+        } catch (error: CancellationException) {
+            if (buffered > 0) write(buffer, buffered)
+            throw error
         } catch (error: IOException) {
-            // 顺序下载即使断流也要报告已收到的尾部数据。
-            if (buffered > 0 && job.isActive) write(buffer, buffered)
+            // 暂停时保留已读前缀。分块异常断流只提交之前已写出的批次。
+            if (buffered > 0 && (rangeBytes == null || !job.isActive)) write(buffer, buffered)
             throw error
         }
         if (count < 0) break

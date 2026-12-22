@@ -152,7 +152,12 @@ class DownloadTask internal constructor(
                     try {
                         withContext(tree.starts) {
                             files.checkWorkPaths()
-                            transfer()
+                            try {
+                                transfer()
+                            } catch (error: CheckpointException) {
+                                // 暂停时切回已取消的上下文会丢弃异常，先保留断点提交结果。
+                                failure = error
+                            }
                         }
                     } finally {
                         files.release()
@@ -176,6 +181,7 @@ class DownloadTask internal constructor(
             val result = committed
             when {
                 result != null -> publish(result)
+                failure is CheckpointException -> setState(NodeState.Failed(failure))
                 getState() !in activeStates -> Unit
                 failure != null -> setState(NodeState.Failed(failure))
                 else -> setState(NodeState.Paused)

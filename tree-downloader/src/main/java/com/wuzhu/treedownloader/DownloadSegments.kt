@@ -3,19 +3,48 @@ package com.wuzhu.treedownloader
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.File
-import java.io.FileDescriptor
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.Collections
 import java.util.zip.CRC32
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
-internal class DownloadSegment(val start: Long, val endExclusive: Long, var nextOffset: Long) {
-    var writtenOffset = nextOffset
+internal data class RangePosition(val offset: Long, val crc: Int)
+
+internal class DownloadSegment(val start: Long, val endExclusive: Long, offset: Long, crc: Int = 0) {
+    // 每段只有一个写者。提交者只读不可变的偏移和 CRC 对，不接触滚动 CRC。
     val writtenCrc = CRC32()
-    var committedCrc = 0
+    @Volatile var written = RangePosition(offset, crc)
+        private set
+    var committed = written
+    val nextOffset get() = committed.offset
+
+    fun record(offset: Long, buffer: ByteArray) {
+        val count = offset - written.offset
+        require(count in 1..buffer.size.toLong() && offset <= endExclusive)
+        writtenCrc.update(buffer, 0, count.toInt())
+        written = RangePosition(offset, writtenCrc.value.toInt())
+    }
+
+    fun reset() {
+        writtenCrc.reset()
+        written = RangePosition(start, 0)
+        committed = written
+    }
 }
+
+internal class CheckpointException(cause: IOException) : IOException("断点提交失败", cause)
 
 internal data class Representation(val url: String, val etag: String, val size: Long)
 
@@ -25,19 +54,14 @@ internal class DownloadSegments private constructor(
     val version: Representation,
     val segments: List<DownloadSegment>,
 ) {
-    var checksum: FileChecksum? = null
+    @Volatile var checksum: FileChecksum? = null
         private set
-    private var checkpointFailure: IOException? = null
+    private var savedChecksum: FileChecksum? = null
+    private val commitRequests = Channel<Unit>(Channel.CONFLATED)
 
     @Synchronized
     fun remember(value: FileChecksum?) {
-        checkpointFailure?.let { throw it }
-        val merged = FileChecksum.merge(checksum, value)
-        if (merged == checksum) return
-        persist {
-            save(newChecksum = merged)
-            checksum = merged
-        }
+        checksum = FileChecksum.merge(checksum, value)
     }
 
     val downloaded: Long get() = segments.sumOf { it.nextOffset - it.start }
@@ -46,69 +70,92 @@ internal class DownloadSegments private constructor(
         SegmentSnapshot(it.start, it.endExclusive, it.nextOffset)
     }))
 
-    // 所有分块都无缓冲地写入同一临时文件，Android 的 fsync 会同步整个文件。
-    // 在此锁内只记录写入调用返回后登记的偏移量。
-    private var pendingBytes = 0L
-    private var lastSync = System.nanoTime()
-
-    @Synchronized
-    fun checkpointWritten(
-        segment: DownloadSegment, offset: Long, fd: FileDescriptor, buffer: ByteArray,
-        progress: (Long, Long, SegmentProgress) -> Unit,
-    ) {
-        checkpointFailure?.let { throw it }
-        val count = offset - segment.writtenOffset
-        require(count in 1..buffer.size.toLong())
-        segment.writtenCrc.update(buffer, 0, count.toInt())
-        pendingBytes += count
-        segment.writtenOffset = offset
-        if (offset != segment.endExclusive && pendingBytes < 1024 * 1024 &&
-            System.nanoTime() - lastSync < 500_000_000L) return
-        flush(fd, progress)
+    fun record(segment: DownloadSegment, offset: Long, buffer: ByteArray) {
+        segment.record(offset, buffer)
+        if (offset == segment.endExclusive) commitRequests.trySend(Unit)
     }
 
-    @Synchronized
-    fun flush(fd: FileDescriptor, progress: (Long, Long, SegmentProgress) -> Unit) {
-        checkpointFailure?.let { throw it }
-        if (pendingBytes == 0L) return
-        persist {
-            fd.sync()
-            save(includeWrites = true)
+    // 所有分块共用一次初始化。首次写入前先打开同步句柄，排队和等正文时不持有句柄或计时器。
+    suspend fun transfer(
+        owner: CoroutineScope, openFile: () -> RandomAccessFile, progress: (Long, Long, SegmentProgress) -> Unit,
+        write: suspend CoroutineScope.(openSegment: () -> RandomAccessFile) -> Unit,
+    ) {
+        // 打开失败也共享同一结果，避免其他分块重试初始化后继续写入。
+        val writer = lazy { runCatching { startCommitter(owner, openFile, progress) } }
+        try {
+            coroutineScope {
+                write {
+                    writer.value.getOrThrow()
+                    openFile()
+                }
+            }
+        } finally {
+            commitRequests.close()
+            if (writer.isInitialized()) {
+                withContext(NonCancellable) { writer.value.getOrThrow().await() }
+            } else if (checksum != savedChecksum) {
+                withContext(NonCancellable + Dispatchers.IO) { checkpointIO { saveChecksum() } }
+            }
         }
-        segments.forEach {
-            it.nextOffset = it.writtenOffset
-            it.committedCrc = it.writtenCrc.value.toInt()
+    }
+
+    private fun startCommitter(
+        owner: CoroutineScope, openFile: () -> RandomAccessFile, progress: (Long, Long, SegmentProgress) -> Unit,
+    ): Deferred<Unit> {
+        val file = checkpointIO(openFile)
+        // 与 HTTP 调用共享父作用域，提交失败会取消正在阻塞读取的请求。
+        return owner.async(start = CoroutineStart.UNDISPATCHED) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                checkpointIO { file.use { commitUntilClosed(it, progress) } }
+            }
         }
-        pendingBytes = 0
-        lastSync = System.nanoTime()
+    }
+
+    private suspend fun commitUntilClosed(file: RandomAccessFile, progress: (Long, Long, SegmentProgress) -> Unit) {
+        do {
+            val closed = withTimeoutOrNull(300L) { commitRequests.receiveCatching().isClosed }
+            flush({ file.fd.sync() }, progress)
+        } while (closed != true)
+    }
+
+    private inline fun <T> checkpointIO(block: () -> T): T = try {
+        block()
+    } catch (error: IOException) {
+        throw CheckpointException(error)
+    }
+
+    private fun saveChecksum() {
+        val digest = checksum
+        if (digest != savedChecksum) save(segments.map { it.committed }, digest)
+    }
+
+    // 仅由提交者调用。同步期间写者可继续发布新位置，留待下一次提交。
+    fun flush(sync: () -> Unit, progress: (Long, Long, SegmentProgress) -> Unit) {
+        if (segments.none { it.written !== it.committed }) return saveChecksum()
+        val positions = segments.map { it.written }
+        val digest = checksum
+        sync()
+        save(positions, digest)
+        segments.forEachIndexed { i, segment -> segment.committed = positions[i] }
         progress(downloaded, version.size, snapshot())
     }
 
-    private inline fun persist(write: () -> Unit) {
-        try {
-            write()
-        } catch (error: IOException) {
-            // 开始取消时，其他分块的写入协程可能已经在等待这把锁。
-            checkpointFailure = error
-            throw error
-        }
-    }
-
-    private fun save(includeWrites: Boolean = false, newChecksum: FileChecksum? = checksum) {
+    private fun save(positions: List<RangePosition>, digest: FileChecksum?) {
         writeRecord(checkpoint) { out ->
             out.writeInt(MAGIC)
             out.writeUTF(version.url)
             out.writeUTF(version.etag)
             out.writeLong(version.size)
             out.writeInt(segments.size)
-            for (segment in segments) {
+            segments.forEachIndexed { index, segment ->
                 out.writeLong(segment.start)
                 out.writeLong(segment.endExclusive)
-                out.writeLong(if (includeWrites) segment.writtenOffset else segment.nextOffset)
-                out.writeInt(if (includeWrites) segment.writtenCrc.value.toInt() else segment.committedCrc)
+                out.writeLong(positions[index].offset)
+                out.writeInt(positions[index].crc)
             }
-            out.writeChecksum(newChecksum)
+            out.writeChecksum(digest)
         }
+        savedChecksum = digest
     }
 
     // 只用已落盘的数据重建滚动 CRC，损坏的分块单独重新下载。
@@ -126,12 +173,7 @@ internal class DownloadSegments private constructor(
                     segment.writtenCrc.update(buffer, 0, count)
                     remaining -= count
                 }
-                if (segment.writtenCrc.value.toInt() != segment.committedCrc) {
-                    segment.nextOffset = segment.start
-                    segment.writtenOffset = segment.start
-                    segment.writtenCrc.reset()
-                    segment.committedCrc = 0
-                }
+                if (segment.writtenCrc.value.toInt() != segment.committed.crc) segment.reset()
             }
         }
     }
@@ -180,7 +222,7 @@ internal class DownloadSegments private constructor(
             }
             return DownloadSegments(file, version, segments).also {
                 it.checksum = checksum
-                it.save()
+                it.save(segments.map { segment -> segment.committed }, checksum)
             }
         }
 
@@ -192,8 +234,7 @@ internal class DownloadSegments private constructor(
             if (length > version.size) return null
             var expected = 0L
             val ranges = List(count) {
-                val range = DownloadSegment(input.readLong(), input.readLong(), input.readLong())
-                range.committedCrc = input.readInt()
+                val range = DownloadSegment(input.readLong(), input.readLong(), input.readLong(), input.readInt())
                 if (range.start != expected || range.endExclusive <= expected || range.endExclusive > version.size ||
                     range.nextOffset !in expected..range.endExclusive) return null
                 expected = range.endExclusive
@@ -202,7 +243,10 @@ internal class DownloadSegments private constructor(
                 else range
             }
             if (expected != version.size) return null
-            return DownloadSegments(file, version, ranges).also { it.checksum = input.readChecksum() }
+            return DownloadSegments(file, version, ranges).also {
+                it.checksum = input.readChecksum()
+                it.savedChecksum = it.checksum
+            }
         }
     }
 }

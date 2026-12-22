@@ -1,5 +1,7 @@
 package com.wuzhu.treedownloader
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -9,6 +11,23 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 
 class ReadBatchesTest {
+    @Test fun pauseWritesAnIncompleteBatchExactlyOnce() = runBlocking {
+        val job = Job()
+        val input = object : ByteArrayInputStream("abc".toByteArray()) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                val count = super.read(b, off, len)
+                job.cancel()
+                return count
+            }
+        }
+        val output = ByteArrayOutputStream()
+        val result = runCatching {
+            input.readBatches(job, null, rangeBytes = 10) { buffer, count -> output.write(buffer, 0, count) }
+        }
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertEquals("abc", output.toString())
+    }
+
     @Test fun shortReadsCombineWithoutConsumingBytesPastTheRange() = runBlocking {
         val bytes = ByteArray(3 * 65536 + 37) { (it % 251).toByte() }
         val input = object : ByteArrayInputStream(bytes) {
