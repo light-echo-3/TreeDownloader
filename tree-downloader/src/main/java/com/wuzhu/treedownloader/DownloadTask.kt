@@ -135,6 +135,7 @@ class DownloadTask internal constructor(
 
     /** 每次执行独立持有请求配置、协程和已提交的结果。 */
     private inner class Run {
+        private val timings = if (tree.config.logTimings) DownloadTimings() else null
         private val requestHeaders = headers.toMap()
         private val httpClient = configuredClient
         var committed: NodeSnapshot? = null
@@ -169,7 +170,10 @@ class DownloadTask internal constructor(
                 failure = e
             } finally {
                 // 释放两处文件占用后再提交结果，确保 join() 返回时结果已可见。
-                withContext(NonCancellable + Dispatchers.IO) { finish(failure) }
+                withContext(NonCancellable + Dispatchers.IO) {
+                    finish(failure)
+                    timings?.log(temp.name, committed != null)
+                }
             }
         }
 
@@ -222,7 +226,7 @@ class DownloadTask internal constructor(
 
             val transfer = RangeTransfer(
                 httpClient ?: defaultDownloadClient, downloadUrl, requestHeaders, tree, temp,
-                onRunning = ::onRunning, progress = ::onProgress, expectedSize = expectedSize,
+                onRunning = ::onRunning, progress = ::onProgress, expectedSize = expectedSize, timings = timings,
             )
             try {
                 val candidate = destination.takeIf {
@@ -251,17 +255,19 @@ class DownloadTask internal constructor(
         }
 
         private fun publishFile(remote: RemoteFile, expected: FileChecksum.Md5?) {
-            val checksum = FileChecksum.verify(temp, expected, remote.checksum, job)
+            val checksum = timings?.verify.measure { FileChecksum.verify(temp, expected, remote.checksum, job, timings) }
             val record = PublishedFile(remote.url, remote.etag, checkNotNull(remote.size), checksum)
-            synchronized(tree) {
-                ensureCurrent()
-                if (!temp.renameTo(destination)) throw DownloadException("临时文件重命名失败")
-                committed = NodeSnapshot(NodeState.Completed, record.size, record.size)
-            }
-            try {
-                record.save(temp)
-            } catch (_: IOException) {
-                // 重命名成功后，已校验的文件便已发布。缓存记录缺失只会影响后续复用。
+            timings?.publish.measure {
+                synchronized(tree) {
+                    ensureCurrent()
+                    if (!temp.renameTo(destination)) throw DownloadException("临时文件重命名失败")
+                    committed = NodeSnapshot(NodeState.Completed, record.size, record.size)
+                }
+                try {
+                    record.save(temp)
+                } catch (_: IOException) {
+                    // 重命名成功后，已校验的文件便已发布。缓存记录缺失只会影响后续复用。
+                }
             }
         }
     }

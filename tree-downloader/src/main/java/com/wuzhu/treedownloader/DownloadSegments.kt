@@ -30,10 +30,10 @@ internal class DownloadSegment(val start: Long, val endExclusive: Long, offset: 
     var committed = written
     val nextOffset get() = committed.offset
 
-    fun record(offset: Long, buffer: ByteArray) {
+    fun record(offset: Long, buffer: ByteArray, timings: DownloadTimings?) {
         val count = offset - written.offset
         require(count in 1..buffer.size.toLong() && offset <= endExclusive)
-        writtenCrc.update(buffer, 0, count.toInt())
+        timings?.crc32.measure { writtenCrc.update(buffer, 0, count.toInt()) }
         written = RangePosition(offset, writtenCrc.value.toInt())
     }
 
@@ -53,6 +53,7 @@ internal class DownloadSegments private constructor(
     private val checkpoint: File,
     val version: Representation,
     val segments: List<DownloadSegment>,
+    private val timings: DownloadTimings?,
 ) {
     @Volatile var checksum: FileChecksum? = null
         private set
@@ -71,7 +72,7 @@ internal class DownloadSegments private constructor(
     }))
 
     fun record(segment: DownloadSegment, offset: Long, buffer: ByteArray) {
-        segment.record(offset, buffer)
+        segment.record(offset, buffer, timings)
         if (offset == segment.endExclusive) commitRequests.trySend(Unit)
     }
 
@@ -83,18 +84,22 @@ internal class DownloadSegments private constructor(
         // 打开失败也共享同一结果，避免其他分块重试初始化后继续写入。
         val writer = lazy { runCatching { startCommitter(owner, openFile, progress) } }
         try {
-            coroutineScope {
-                write {
-                    writer.value.getOrThrow()
-                    openFile()
+            timings?.transfer.measure {
+                coroutineScope {
+                    write {
+                        writer.value.getOrThrow()
+                        openFile()
+                    }
                 }
             }
         } finally {
-            commitRequests.close()
-            if (writer.isInitialized()) {
-                withContext(NonCancellable) { writer.value.getOrThrow().await() }
-            } else if (checksum != savedChecksum) {
-                withContext(NonCancellable + Dispatchers.IO) { checkpointIO { saveChecksum() } }
+            timings?.finalFlushWait.measure {
+                commitRequests.close()
+                if (writer.isInitialized()) {
+                    withContext(NonCancellable) { writer.value.getOrThrow().await() }
+                } else if (checksum != savedChecksum) {
+                    withContext(NonCancellable + Dispatchers.IO) { checkpointIO { saveChecksum() } }
+                }
             }
         }
     }
@@ -134,13 +139,13 @@ internal class DownloadSegments private constructor(
         if (segments.none { it.written !== it.committed }) return saveChecksum()
         val positions = segments.map { it.written }
         val digest = checksum
-        sync()
+        timings?.dataSync.measure { sync() }
         save(positions, digest)
         segments.forEachIndexed { i, segment -> segment.committed = positions[i] }
         progress(downloaded, version.size, snapshot())
     }
 
-    private fun save(positions: List<RangePosition>, digest: FileChecksum?) {
+    private fun save(positions: List<RangePosition>, digest: FileChecksum?) = timings?.checkpointSave.measure {
         writeRecord(checkpoint) { out ->
             out.writeInt(MAGIC)
             out.writeUTF(version.url)
@@ -193,7 +198,7 @@ internal class DownloadSegments private constructor(
         fun open(
             temp: File, version: Representation,
             segmentSizeBytes: Long = DownloadConfig().segmentSizeBytes, checksum: FileChecksum? = null,
-            job: Job? = null,
+            job: Job? = null, timings: DownloadTimings? = null,
         ): DownloadSegments {
             val file = checkpoint(temp)
             val saved = readRecord(file) { input ->
@@ -202,7 +207,7 @@ internal class DownloadSegments private constructor(
                 val length = temp.length().takeIf { it > 0 }
                     ?: temp.openIfPresent()?.use { it.channel.size() }
                     ?: return@readRecord null
-                read(input, file, length, version)
+                read(input, file, length, version, timings)
             }
             if (saved != null) {
                 saved.verifyRanges(temp, job)
@@ -212,7 +217,7 @@ internal class DownloadSegments private constructor(
             discard(temp)
             RandomAccessFile(temp, "rw").use {
                 it.setLength(0)
-                it.fd.sync()
+                timings?.dataSync.measure { it.fd.sync() }
             }
             val count = minOf((version.size - 1) / segmentSizeBytes + 1, MAX_PLAN_ENTRIES.toLong()).toInt()
             var start = 0L
@@ -220,13 +225,15 @@ internal class DownloadSegments private constructor(
                 val length = version.size / count + if (index < version.size % count) 1 else 0
                 DownloadSegment(start, start + length, start).also { start = it.endExclusive }
             }
-            return DownloadSegments(file, version, segments).also {
+            return DownloadSegments(file, version, segments, timings).also {
                 it.checksum = checksum
                 it.save(segments.map { segment -> segment.committed }, checksum)
             }
         }
 
-        private fun read(input: DataInputStream, file: File, length: Long, version: Representation): DownloadSegments? {
+        private fun read(
+            input: DataInputStream, file: File, length: Long, version: Representation, timings: DownloadTimings?,
+        ): DownloadSegments? {
             if (input.readInt() != MAGIC || input.readUTF() != version.url ||
                 input.readUTF() != version.etag || input.readLong() != version.size) return null
             val count = input.readInt()
@@ -243,7 +250,7 @@ internal class DownloadSegments private constructor(
                 else range
             }
             if (expected != version.size) return null
-            return DownloadSegments(file, version, ranges).also {
+            return DownloadSegments(file, version, ranges, timings).also {
                 it.checksum = input.readChecksum()
                 it.savedChecksum = it.checksum
             }

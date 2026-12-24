@@ -8,6 +8,8 @@ data class DownloadConfig @JvmOverloads constructor(
     val maxConcurrentRequests: Int = 8,
     /** 整棵下载树共享的文件数据下载速率上限，单位为字节/秒。默认值 null 表示不限速。 */
     val maxBytesPerSecond: Long? = null,
+    /** 每次执行结束后在 TreeDownloader 日志中输出分阶段耗时。 */
+    val logTimings: Boolean = false,
 ) {
     init {
         require(maxBytesPerSecond == null || maxBytesPerSecond > 0) { "maxBytesPerSecond must be positive" }

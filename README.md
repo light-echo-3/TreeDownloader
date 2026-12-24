@@ -96,6 +96,16 @@ Pixel 7 在同一 Wi-Fi 下关闭预热和限速，各测两轮，耗时从启�
 
 同一进程内，独立任务和各根组共用文件占用检查。并发写入同一目标或其临时文件的任务会进入失败状态，可在写入结束后重试。调用 `Downloader.deleteTempFile(localFile)` 清理临时文件时，只需传入目标文件路径。文件被占用时返回 `false`。直接调用已注册根组的 `destroy()` 会同步注销该实例。
 
+### 查看下载耗时
+
+设置 `DownloadConfig(logTimings = true)`，在 Logcat 的 `TreeDownloader` 标签下筛选 `Timing file=`。默认关闭。每次执行结束输出一行，`totalMs` 包含排队和收尾。分块下载的各项耗时单位为毫秒。
+
+- `probeMs` 为成功的单字节探测请求耗时，`prepareMs` 为创建或恢复断点耗时。直接下载没有单字节探测。
+- `transferMs` 为分块工作协程的实际经过时间，含请求等待和写入。`finalFlushWaitMs` 为所有分块退出后等待断点提交者收尾的时间。
+- `responseReadMs` 累计各分块读取响应体的耗时，包含确认响应结束的等待。`writeMs`、`crc32Ms` 分别累计写入数据和更新 CRC32 的耗时。
+- `dataSyncMs`、`checkpointSaveMs` 分别累计同步数据和保存断点的耗时，包含创建初始断点时的操作。`writes`、`syncs`、`saves` 为对应操作次数。各项累计耗时可能重叠，不能与准备、传输或收尾耗时相加。
+- `verifyMs` 为发布前的整文件校验耗时，使用 MD5 时包含 `md5ReadMs` 和 `md5ComputeMs`。`publishMs` 包括重命名和保存完成记录。未执行的阶段记为 0。
+
 ### 查看下载记录
 
 用浏览器打开本地的 [`.ranges` 查看器](tools/RangesViewer.html)，将目标文件同级 `.treedownloader/` 目录中的 `.ranges` 文件拖入页面。查看器离线解析续传断点（`RXS3`）和完成记录（`RXP1`），支持查看分块进度、校验值和导出 JSON。分享记录前请检查 URL 中是否包含凭据。

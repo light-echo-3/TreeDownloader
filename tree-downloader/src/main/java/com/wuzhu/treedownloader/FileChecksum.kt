@@ -60,13 +60,15 @@ internal sealed class FileChecksum {
                 false
             }
 
-        fun verify(file: File, expected: Md5?, remote: FileChecksum?, job: Job): FileChecksum {
+        fun verify(
+            file: File, expected: Md5?, remote: FileChecksum?, job: Job, timings: DownloadTimings? = null,
+        ): FileChecksum {
             if (expected == null && remote is Crc64) {
                 val crc = remote.value ?: throw ChecksumMismatch("整文件 CRC64 无效或不一致")
                 OssCrc64.verify(file, crc, job)
                 return remote
             }
-            val digest = Md5(MD5Utils.digest(file, job))
+            val digest = Md5(MD5Utils.digest(file, job, timings))
             if ((expected != null && expected != digest) || (remote is Md5 && remote != digest)) {
                 throw ChecksumMismatch("下载文件 MD5 校验失败")
             }

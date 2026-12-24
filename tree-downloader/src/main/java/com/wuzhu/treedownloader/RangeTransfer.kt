@@ -50,6 +50,7 @@ internal class RangeTransfer(
     private val onRunning: () -> Unit,
     private val progress: (Long, Long?, SegmentProgress) -> Unit,
     private val expectedSize: Long? = null,
+    private val timings: DownloadTimings? = null,
 ) {
     private val base = Request.Builder().url(url).apply {
         headers.forEach { (name, value) -> header(name, value) }
@@ -115,6 +116,7 @@ internal class RangeTransfer(
         val probeClient = if (saved?.etag != null) {
             conditionalClient(saved.url, "If-None-Match", saved.etag)
         } else client
+        val probeStart = if (timings != null && !direct) System.nanoTime() else 0L
         probeClient.newCall(req).executeCancellable { response ->
             val length = validatedLength(response)
             when (response.code()) {
@@ -129,7 +131,9 @@ internal class RangeTransfer(
                     } else Probe.Fallback
                 }
                 206 -> try {
-                    if (direct) receiveFirstRange(job, response) else probe(response, saved)
+                    if (direct) receiveFirstRange(job, response) else probe(response, saved).also {
+                        timings?.probe?.add(System.nanoTime() - probeStart)
+                    }
                 } catch (_: UnsafeRange) {
                     Probe.Fallback
                 }
@@ -157,7 +161,9 @@ internal class RangeTransfer(
         val meta = metadata(response, size, true)
         val version = Representation(meta.url, meta.etag ?: throw UnsafeRange(), size)
         val body = rangeBody(response, version, 0, size)
-        val plan = DownloadSegments.open(temp, version, checksum = meta.checksum)
+        val plan = timings?.prepare.measure {
+            DownloadSegments.open(temp, version, checksum = meta.checksum, timings = timings)
+        }
         progress(0, size, plan.snapshot())
         plan.transfer(this, ::openTemp, progress) { openSegment ->
             writeRange(job, body, plan, plan.segments.single(), openSegment)
@@ -183,7 +189,11 @@ internal class RangeTransfer(
     private suspend fun downloadRanges(probe: Probe.Version): RemoteFile {
         val version = probe.value
         val plan = withContext(Dispatchers.IO) {
-            DownloadSegments.open(temp, version, tree.config.segmentSizeBytes, probe.checksum, coroutineContext.job)
+            timings?.prepare.measure {
+                DownloadSegments.open(
+                    temp, version, tree.config.segmentSizeBytes, probe.checksum, coroutineContext.job, timings,
+                )
+            }
         }
         progress(plan.downloaded, version.size, plan.snapshot())
         val pending = plan.segments.filter { it.nextOffset < it.endExclusive }
@@ -251,15 +261,15 @@ internal class RangeTransfer(
         var position = segment.nextOffset
         var output: RandomAccessFile? = null
         try {
-            input.readBatches(job, tree.rateLimiter, segment.endExclusive - position) { buffer, count ->
+            input.readBatches(job, tree.rateLimiter, segment.endExclusive - position, timings) { buffer, count ->
                 val file = output ?: openSegment().also {
                     output = it
                     it.seek(position)
                 }
-                file.write(buffer, 0, count)
+                timings?.write.measure { file.write(buffer, 0, count) }
                 position += count
                 if (position == segment.endExclusive) {
-                    if (input.read() != -1) throw UnsafeRange()
+                    if (timings?.responseRead.measure { input.read() } != -1) throw UnsafeRange()
                     job.ensureActive()
                 }
                 plan.record(segment, position, buffer)
@@ -276,7 +286,7 @@ internal class RangeTransfer(
         return body to metadata(response, body.contentLength().takeIf { it >= 0 }, true)
     }
 
-    private suspend fun writeFull(job: Job, body: ResponseBody, meta: RemoteFile): RemoteFile {
+    private suspend fun writeFull(job: Job, body: ResponseBody, meta: RemoteFile): RemoteFile = timings?.transfer.measure {
         val total = meta.size ?: expectedSize
         var written = 0L
         RandomAccessFile(temp, "rw").use { file ->
@@ -288,12 +298,12 @@ internal class RangeTransfer(
             var reported = 0L
             var lastReport = System.nanoTime()
             try {
-                input.readBatches(job, tree.rateLimiter) { buffer, count ->
+                input.readBatches(job, tree.rateLimiter, timings = timings) { buffer, count ->
                     if (total != null && count > total - written) {
                         if (meta.size == null) throw ChecksumMismatch("完整响应超过预期文件大小")
                         throw IOException("完整响应超过声明长度")
                     }
-                    file.write(buffer, 0, count)
+                    timings?.write.measure { file.write(buffer, 0, count) }
                     written += count
                     val now = System.nanoTime()
                     if (reported == 0L || written - reported >= PROGRESS_BYTES || now - lastReport >= PROGRESS_NANOS) {
@@ -306,12 +316,12 @@ internal class RangeTransfer(
                     if (meta.size == null) throw ChecksumMismatch("完整响应小于预期文件大小")
                     throw EOFException("完整响应提前结束")
                 }
-                file.fd.sync()
+                timings?.dataSync.measure { file.fd.sync() }
             } finally {
                 if (written != reported) progress(written, total, SegmentProgress.Sequential)
             }
         }
-        return if (meta.size == null) meta.copy(size = written) else meta
+        if (meta.size == null) meta.copy(size = written) else meta
     }
 
     private fun ensureDirectory() {
@@ -367,7 +377,7 @@ private const val WRITE_BYTES = 64 * 1024
 
 /** 合并短读。顺序下载首包立即写出，限速时仍按原有粒度读取和扣费。 */
 internal suspend fun InputStream.readBatches(
-    job: Job, limiter: DownloadRateLimiter?, rangeBytes: Long? = null,
+    job: Job, limiter: DownloadRateLimiter?, rangeBytes: Long? = null, timings: DownloadTimings? = null,
     write: (ByteArray, Int) -> Unit,
 ) {
     val limit = rangeBytes ?: Long.MAX_VALUE
@@ -381,7 +391,9 @@ internal suspend fun InputStream.readBatches(
         val space = limiter?.bufferSize ?: (WRITE_BYTES - (received % WRITE_BYTES).toInt())
         val count = try {
             job.ensureActive()
-            val bytes = read(buffer, buffered, minOf(limit - received, space.toLong()).toInt())
+            val bytes = timings?.responseRead.measure {
+                read(buffer, buffered, minOf(limit - received, space.toLong()).toInt())
+            }
             if (bytes < 0 && rangeBytes != null) throw EOFException("分块响应提前结束")
             bytes
         } catch (error: CancellationException) {

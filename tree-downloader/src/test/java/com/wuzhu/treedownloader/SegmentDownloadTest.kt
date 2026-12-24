@@ -1,5 +1,6 @@
 package com.wuzhu.treedownloader
 
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -25,6 +26,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.logging.Handler
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 
 class SegmentDownloadTest {
     @get:Rule val directory = TemporaryFolder()
@@ -62,6 +66,87 @@ class SegmentDownloadTest {
             private set
         @Synchronized fun enter() { active++; max = maxOf(max, active) }
         @Synchronized fun leave() { active-- }
+    }
+
+    @Test fun timingsCountInitialSyncAndSaveOnlyOnNewCheckpoints() {
+        val temp = directory.newFile()
+        val version = Representation("https://example.test/asset", tag, 2)
+        val timings = DownloadTimings()
+        DownloadSegments.open(temp, version, timings = timings)
+        assertEquals(1L, timings.dataSync.count)
+        assertEquals(1L, timings.checkpointSave.count)
+
+        val resumed = DownloadTimings()
+        DownloadSegments.open(temp, version, timings = resumed)
+        assertEquals(0L, resumed.dataSync.count)
+        assertEquals(0L, resumed.checkpointSave.count)
+    }
+
+    @Test fun responseReadTimingsIncludeEndOfEachChunkedRange() = runBlocking {
+        dispatch { req ->
+            val index = bounds(req).first
+            MockResponse().setResponseCode(206).setHeader("ETag", tag)
+                .setHeader("Content-Range", "bytes $index-$index/2")
+                .setChunkedBody("x", 1)
+        }
+        val timings = DownloadTimings()
+        val tree = DownloadTree(config.copy(segmentSizeBytes = 1, logTimings = true))
+        val temp = directory.newFile()
+        try {
+            val transfer = RangeTransfer(
+                defaultDownloadClient, server.url("/asset").toString(), emptyMap(), tree, temp,
+                onRunning = {}, progress = { _, _, _ -> }, timings = timings,
+            )
+            withTimeout(5000) { transfer.download() }
+            assertEquals("xx", temp.readText())
+            // 每块读取一个字节，再读一次确认响应结束。单字节探测单独计时。
+            assertEquals(4L, timings.responseRead.count)
+        } finally {
+            tree.scope.cancel()
+        }
+    }
+
+    @Test fun phaseTimingsAreOptInAndAggregateConcurrentRangesOnce() = runBlocking {
+        dispatch { req -> part(bounds(req)) }
+        val logger = Logger.getLogger("TreeDownloader")
+        val messages = Collections.synchronizedList(mutableListOf<String>())
+        val handler = object : Handler() {
+            override fun publish(record: LogRecord) {
+                if (record.message.startsWith("Timing ")) messages.add(record.message)
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        logger.addHandler(handler)
+        try {
+            for (enabled in listOf(false, true)) {
+                val target = File(directory.root, "payload-$enabled")
+                val task = DownloadTask(server.url("/asset").toString(), target.path,
+                    config = if (enabled) config.copy(logTimings = true) else config)
+                try {
+                    withTimeout(10000) { task.download() }
+                    assertEquals(NodeState.Completed, task.getState())
+                    assertArrayEquals(bytes, target.readBytes())
+                    assertEquals(if (enabled) 1 else 0, messages.size)
+                } finally {
+                    task.destroy()
+                }
+            }
+            val values = messages.single().split(' ').drop(1).associate { it.substringBefore('=') to it.substringAfter('=') }
+            assertEquals("true", values["completed"])
+            assertTrue(values.getValue("writes").toLong() >= bytes.size / 65536)
+            assertTrue(values.getValue("syncs").toLong() > 0)
+            assertEquals(values["syncs"], values["saves"])
+            for (key in listOf("probe", "prepare", "transfer", "write", "crc32", "responseRead", "dataSync",
+                "checkpointSave", "finalFlushWait", "md5Read", "md5Compute", "verify", "publish")) {
+                assertTrue(key, values.getValue(key + "Ms").toDouble() >= 0)
+            }
+            assertTrue(values.getValue("verifyMs").toDouble() >=
+                values.getValue("md5ReadMs").toDouble() + values.getValue("md5ComputeMs").toDouble())
+            assertTrue(values.getValue("totalMs").toDouble() >= values.getValue("transferMs").toDouble())
+        } finally {
+            logger.removeHandler(handler)
+        }
     }
 
     @Test fun interruptedRangesAndFailedFullFallbackRetainTheCheckpoint() = runBlocking {
