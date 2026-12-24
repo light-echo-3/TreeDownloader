@@ -19,7 +19,7 @@ object MD5Utils {
         val digest = MessageDigest.getInstance("MD5")
         var computeNanos = 0L
         FileInputStream(file).use { input ->
-            val buffer = ByteArray(8192)
+            val buffer = ByteArray(256 * 1024)
             while (true) {
                 job?.ensureActive()
                 val read = input.read(buffer)
